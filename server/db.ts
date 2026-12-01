@@ -727,6 +727,38 @@ export async function runStartupMigrations(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS "resource_allocations_org_idx" ON "resource_allocations" ("organization_id", "start_date");
     `);
 
+    // Dipendenze tra task e baseline del piano (voce 416). Additiva e idempotente.
+    await safeMigrate('task_dependencies_project_baselines', `
+      CREATE TABLE IF NOT EXISTS "task_dependencies" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "predecessor_task_id" uuid NOT NULL REFERENCES "tasks"("id") ON DELETE CASCADE,
+        "successor_task_id" uuid NOT NULL REFERENCES "tasks"("id") ON DELETE CASCADE,
+        "type" text NOT NULL DEFAULT 'finish_to_start',
+        "lag_days" integer NOT NULL DEFAULT 0,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        CONSTRAINT "task_dependencies_type_check" CHECK ("type" = 'finish_to_start'),
+        CONSTRAINT "task_dependencies_self_check" CHECK ("predecessor_task_id" <> "successor_task_id"),
+        CONSTRAINT "task_dependencies_lag_check" CHECK ("lag_days" BETWEEN -365 AND 365)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS "task_dependencies_pair_idx" ON "task_dependencies" ("predecessor_task_id", "successor_task_id");
+      CREATE INDEX IF NOT EXISTS "task_dependencies_successor_idx" ON "task_dependencies" ("successor_task_id");
+
+      CREATE TABLE IF NOT EXISTS "project_baselines" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "project_id" uuid NOT NULL REFERENCES "projects"("id") ON DELETE CASCADE,
+        "sales_order_id" uuid REFERENCES "sales_orders"("id") ON DELETE SET NULL,
+        "name" text NOT NULL,
+        "note" text,
+        "items" jsonb NOT NULL,
+        "captured_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS "project_baselines_project_idx" ON "project_baselines" ("organization_id", "project_id");
+    `);
+
     client.release();
     return true;
   } catch (error) {
