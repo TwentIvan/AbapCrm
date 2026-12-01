@@ -3383,6 +3383,9 @@ export class DatabaseStorage implements IStorage {
             eq(timeEntries.userId, owner.userId),
             eq(timeEntries.organizationId, owner.organizationId),
             isNull(timeEntries.salesOrderItemId),
+            // Voce 413: solo ore fatturabili e ancora approvate al momento della scrittura.
+            eq(timeEntries.isBillable, true),
+            eq(timeEntries.approvalStatus, "approved"),
           ))
           .returning({ id: timeEntries.id });
         if (linked.length !== line.timeEntryIds.length) {

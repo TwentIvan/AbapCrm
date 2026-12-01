@@ -23,6 +23,9 @@ import { registerApiTokenRoutes } from "./api-token-routes";
 import { registerCustomerInvoiceRoutes } from "./customer-invoice-routes";
 import { customerInvoiceDbStore, salesOrderHasActiveInvoices, salesOrderItemIsInvoiced } from "./customer-invoice-store";
 import { manualOrderStatusError } from "./customer-invoices";
+import { registerTimeApprovalRoutes } from "./time-approval-routes";
+import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore } from "./time-billing-store";
+import { checkEntryDelete, checkEntryUpdate, checkManualTimesheetStatus } from "./time-billing";
 import { registerOpenApiRoute } from "./openapi";
 import { storage } from "./storage";
 import { proposalDiscussionContext } from "./proposal-discussion-context";
@@ -610,6 +613,12 @@ export function registerRoutes(app: Express): Server {
 
   // Fatture attive e incassi (voce 412): lettura e bozze anche da token, emissione solo dall'utente con conferma.
   registerCustomerInvoiceRoutes(app, customerInvoiceDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
+
+  // Approvazione delle ore e tasso di fatturabilità (voce 413). Registrate prima di /api/time-entries/:id.
+  registerTimeApprovalRoutes(app, timeApprovalDbStore, {
     isOrganizationMember: async (userId, organizationId) =>
       (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
   });
@@ -4221,6 +4230,8 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
         endTime: req.body.endTime ? new Date(req.body.endTime) : undefined,
         description: req.body.description || undefined,
         isRunning: req.body.isRunning === true,
+        // Voce 413: fatturabile se indicato, altrimenti come il task o il progetto (interni e garanzia → no).
+        isBillable: typeof req.body.isBillable === "boolean" ? req.body.isBillable : await defaultBillableForTask(task),
         userId: req.user!.id
       });
 
@@ -4228,11 +4239,22 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
       if (entryData.isRunning) {
         const allRunning = await storage.getAllRunningTimeEntries(req.user!.id);
         for (const running of allRunning) {
-          await storage.stopTimeEntry(running.id, req.user!.id);
+          const stopped = await storage.stopTimeEntry(running.id, req.user!.id);
+          if (stopped) await freezeIfNeeded(running, stopped);
         }
       }
 
-      const entry = await storage.createTimeEntry(entryData);
+      // Un'ora creata già chiusa ha la sua durata: serve all'ordine e al congelamento della tariffa.
+      const closedMinutes = !entryData.isRunning && entryData.endTime
+        ? Math.round((entryData.endTime.getTime() - entryData.startTime.getTime()) / 60000)
+        : null;
+      if (closedMinutes !== null && closedMinutes < 0) {
+        return res.status(400).json({ error: "La fine dell'ora precede l'inizio" });
+      }
+      const created = await storage.createTimeEntry(
+        closedMinutes !== null ? ({ ...entryData, duration: closedMinutes } as typeof entryData) : entryData,
+      );
+      const entry = await freezeIfNeeded(undefined, created);
       res.status(201).json(entry);
     } catch (error) {
       console.error("Time entry creation error:", error);
@@ -4243,11 +4265,34 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
   app.put("/api/time-entries/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      // Il collegamento alla riga d'ordine lo imposta solo la conversione in ordine.
-      const { salesOrderItemId: _salesOrderItemId, ...update } = req.body ?? {};
-      const entry = await storage.updateTimeEntry(req.params.id, update, req.user!.id);
-      if (!entry) return res.sendStatus(404);
-      res.json(entry);
+      // Il collegamento alla riga d'ordine lo imposta solo la conversione in ordine; approvazione e tariffe
+      // congelate solo il server (voce 413).
+      const {
+        salesOrderItemId: _salesOrderItemId,
+        approvalStatus: _approvalStatus,
+        approvedAt: _approvedAt,
+        billRate: _billRate,
+        billRateCurrency: _billRateCurrency,
+        rateAgreementId: _rateAgreementId,
+        ratePartnerId: _ratePartnerId,
+        costRate: _costRate,
+        ratesFrozenAt: _ratesFrozenAt,
+        userId: _userId,
+        organizationId: _organizationId,
+        id: _id,
+        ...update
+      } = req.body ?? {};
+      if ("isBillable" in update && typeof update.isBillable !== "boolean") {
+        return res.status(400).json({ error: "isBillable deve essere true o false" });
+      }
+      const existing = await storage.getTimeEntry(req.params.id, req.user!.id);
+      if (!existing) return res.sendStatus(404);
+      // Ore approvate o già ordinate: durata, task, data e fatturabilità non cambiano (409).
+      const lock = checkEntryUpdate(existing, update);
+      if (!lock.ok) return res.status(lock.status).json(lock.body);
+      const updated = await storage.updateTimeEntry(req.params.id, update, req.user!.id);
+      if (!updated) return res.sendStatus(404);
+      res.json(await freezeIfNeeded(existing, updated));
     } catch (error) {
       res.status(400).json({ error: "Invalid time entry data" });
     }
@@ -4255,13 +4300,21 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
 
   app.post("/api/time-entries/:id/stop", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const before = await storage.getTimeEntry(req.params.id, req.user!.id);
+    if (!before) return res.sendStatus(404);
+    if (!before.isRunning) return res.json(before);
     const entry = await storage.stopTimeEntry(req.params.id, req.user!.id);
     if (!entry) return res.sendStatus(404);
-    res.json(entry);
+    // Chiusura dell'ora: si congelano tariffa e costo validi quel giorno (voce 413).
+    res.json(await freezeIfNeeded(before, entry));
   });
 
   app.delete("/api/time-entries/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const existing = await storage.getTimeEntry(req.params.id, req.user!.id);
+    if (!existing) return res.sendStatus(404);
+    const lock = checkEntryDelete(existing);
+    if (!lock.ok) return res.status(lock.status).json(lock.body);
     const deleted = await storage.deleteTimeEntry(req.params.id, req.user!.id);
     if (!deleted) return res.sendStatus(404);
     res.sendStatus(204);
@@ -4343,8 +4396,26 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
   app.put("/api/timesheets/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      const timesheet = await storage.updateTimesheet(req.params.id, req.body, req.user!.id);
+      // Voce 413: l'approvazione del cliente si registra solo da /:id/approve (e si toglie da /:id/reopen).
+      const {
+        approvedAt: _approvedAt,
+        approvedByName: _approvedByName,
+        approvedByUserId: _approvedByUserId,
+        approvalNote: _approvalNote,
+        userId: _userId,
+        id: _id,
+        ...update
+      } = req.body ?? {};
+      const current = await storage.getTimesheet(req.params.id, req.user!.id);
+      if (!current) return res.sendStatus(404);
+      const statusCheck = checkManualTimesheetStatus(current.status, update.status);
+      if (!statusCheck.ok) return res.status(statusCheck.status).json(statusCheck.body);
+      const timesheet = await storage.updateTimesheet(req.params.id, update, req.user!.id);
       if (!timesheet) return res.sendStatus(404);
+      // Timesheet inviato al cliente: le sue ore passano in approvazione.
+      if (update.status === "sent" && current.status !== "sent") {
+        await submitTimesheetEntries(req.user!.id, timesheet.timeEntryIds ?? []);
+      }
       res.json(timesheet);
     } catch (error) {
       res.status(400).json({ error: "Invalid timesheet data" });

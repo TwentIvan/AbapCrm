@@ -4,6 +4,9 @@
 // (partner, progetto, task, tipo di lavoro, risorsa), valida alla data dell'ora; le ore si raggruppano in righe per
 // progetto, tipo di lavoro e accordo; l'IVA viene dal partner o, se non ne ha una propria, dall'organizzazione.
 // Nessuna tariffa di ripiego: senza accordo la richiesta fallisce (422). Un'ora già ordinata dà 409.
+// Voce 413: entrano solo le ore fatturabili (le altre, interne o in garanzia, sono escluse senza errore e riportate in
+// excludedTimeEntryIds) e approvate (altrimenti 409). Un'ora con la tariffa congelata alla chiusura per lo stesso
+// cliente usa quella; le ore senza tariffa congelata (precedenti alla 413 o di un altro cliente) la risolvono ora.
 // Questo modulo non tocca il database: lo fa la route attraverso le dipendenze.
 
 export type RateContext = {
@@ -85,6 +88,12 @@ export type TimeEntryLike = {
   duration: number | null;
   isRunning: boolean;
   salesOrderItemId: string | null;
+  isBillable: boolean;
+  approvalStatus: string;
+  billRate: string | null;
+  billRateCurrency: string | null;
+  rateAgreementId: string | null;
+  ratePartnerId: string | null;
 };
 
 export type TaskLike = { id: string; title: string; projectId: string | null; taskType: string };
@@ -119,7 +128,8 @@ export type PlannedLine = {
   taskId: string | null;
   humanResourceId: string | null;
   taskType: string;
-  rateAgreementId: string;
+  /** null se la tariffa congelata viene da un accordo poi eliminato. */
+  rateAgreementId: string | null;
   workDate: Date;
   timeEntryIds: string[];
   notes: string;
@@ -134,6 +144,8 @@ export type TimesheetOrderPlan = {
   taxes: string;
   total: string;
   lines: PlannedLine[];
+  /** Ore indicate ma non fatturabili: restano fuori dall'ordine. */
+  excludedTimeEntryIds: string[];
 };
 
 export type PlanResult =
@@ -205,36 +217,58 @@ export async function planTimesheetOrder(input: TimesheetOrderInput, deps: Times
     return bad("Ore ancora in corso o senza durata", { timeEntryIds: notClosed });
   }
 
+  // Solo ore fatturabili (le altre restano fuori senza selezione manuale) e approvate
+  const excludedTimeEntryIds = entries.filter((e) => !e.isBillable).map((e) => e.id);
+  const billable = entries.filter((e) => e.isBillable);
+  if (!billable.length) {
+    return { ok: false, status: 422, body: { error: "Nessuna ora fatturabile tra quelle indicate", excludedTimeEntryIds } };
+  }
+  const notApproved = billable.filter((e) => e.approvalStatus !== "approved");
+  if (notApproved.length) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: "Alcune ore fatturabili non sono ancora approvate dal cliente",
+        notApproved: notApproved.map((e) => ({ timeEntryId: e.id, approvalStatus: e.approvalStatus })),
+      },
+    };
+  }
+  const billableIds = billable.map((e) => e.id);
+
   // Nessuna doppia fatturazione
   const alreadyOrdered = new Map<string, AlreadyOrdered>();
-  for (const e of entries) {
+  for (const e of billable) {
     if (e.salesOrderItemId) alreadyOrdered.set(e.id, { timeEntryId: e.id, salesOrderItemId: e.salesOrderItemId, salesOrderId: null });
   }
   // Le righe d'ordine riportano anche l'ordine: dove ci sono, prevalgono sul solo collegamento dell'ora.
-  for (const o of await deps.findOrderedInItems(ids)) alreadyOrdered.set(o.timeEntryId, o);
+  for (const o of await deps.findOrderedInItems(billableIds)) alreadyOrdered.set(o.timeEntryId, o);
   if (alreadyOrdered.size) {
     return {
       ok: false,
       status: 409,
       body: {
         error: "Alcune ore sono già in un ordine",
-        alreadyOrdered: ids.filter((id) => alreadyOrdered.has(id)).map((id) => alreadyOrdered.get(id)!),
+        alreadyOrdered: billableIds.filter((id) => alreadyOrdered.has(id)).map((id) => alreadyOrdered.get(id)!),
       },
     };
   }
 
   // Contesto di ogni ora
-  const tasks = new Map((await deps.getTasks(Array.from(new Set(entries.map((e) => e.taskId))))).map((t) => [t.id, t]));
+  const tasks = new Map((await deps.getTasks(Array.from(new Set(billable.map((e) => e.taskId))))).map((t) => [t.id, t]));
   const projectIds = Array.from(new Set(Array.from(tasks.values()).map((t) => t.projectId).filter((p): p is string => !!p)));
   const projects = new Map((projectIds.length ? await deps.getProjects(projectIds) : []).map((p) => [p.id, p]));
   const resources = new Map<string, string | undefined>();
-  for (const userId of Array.from(new Set(entries.map((e) => e.userId)))) resources.set(userId, await deps.getHumanResourceId(userId));
+  for (const userId of Array.from(new Set(billable.map((e) => e.userId)))) resources.set(userId, await deps.getHumanResourceId(userId));
   const agreements = sortByPriority(await deps.getRateAgreements());
 
-  type Resolved = { entry: TimeEntryLike; context: RateContext; agreement: RateAgreementLike };
+  const agreementNames = new Map(agreements.map((a) => [a.id, a.name]));
+
+  type AppliedRate = { agreementId: string | null; name: string; hourlyRate: string; currency: string; frozen: boolean };
+  type Resolved = { entry: TimeEntryLike; context: RateContext; rate: AppliedRate };
   const resolved: Resolved[] = [];
   const unresolved: Array<{ timeEntryId: string } & RateContext & { workDate: string }> = [];
-  for (const entry of [...entries].sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime())) {
+  for (const entry of [...billable].sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime())) {
     const task = tasks.get(entry.taskId);
     const context: RateContext = {
       partnerId,
@@ -244,9 +278,29 @@ export async function planTimesheetOrder(input: TimesheetOrderInput, deps: Times
       humanResourceId: resources.get(entry.userId),
     };
     const at = new Date(entry.startTime);
+    // Tariffa congelata alla chiusura dell'ora per questo stesso cliente: i consuntivi non cambiano con l'accordo.
+    if (entry.billRate !== null && Number.isFinite(Number(entry.billRate)) && entry.ratePartnerId === partnerId) {
+      resolved.push({
+        entry,
+        context,
+        rate: {
+          agreementId: entry.rateAgreementId,
+          name: (entry.rateAgreementId && agreementNames.get(entry.rateAgreementId)) || "accordo non più presente",
+          hourlyRate: entry.billRate,
+          currency: entry.billRateCurrency || "EUR",
+          frozen: true,
+        },
+      });
+      continue;
+    }
     const agreement = matchRateAgreement(agreements.filter((a) => isAgreementValidAt(a, at)), context);
-    if (agreement && Number.isFinite(Number(agreement.hourlyRate))) resolved.push({ entry, context, agreement });
-    else unresolved.push({ timeEntryId: entry.id, ...context, workDate: at.toISOString() });
+    if (agreement && Number.isFinite(Number(agreement.hourlyRate))) {
+      resolved.push({
+        entry,
+        context,
+        rate: { agreementId: agreement.id, name: agreement.name, hourlyRate: agreement.hourlyRate, currency: agreement.currency || "EUR", frozen: false },
+      });
+    } else unresolved.push({ timeEntryId: entry.id, ...context, workDate: at.toISOString() });
   }
   if (unresolved.length) {
     return {
@@ -256,7 +310,7 @@ export async function planTimesheetOrder(input: TimesheetOrderInput, deps: Times
     };
   }
 
-  const currencies = Array.from(new Set(resolved.map((r) => r.agreement.currency || "EUR")));
+  const currencies = Array.from(new Set(resolved.map((r) => r.rate.currency)));
   if (currencies.length > 1) {
     return {
       ok: false,
@@ -265,14 +319,15 @@ export async function planTimesheetOrder(input: TimesheetOrderInput, deps: Times
     };
   }
 
-  // Righe: una per progetto, tipo di lavoro e accordo (quindi tariffa)
-  type Group = { key: string; projectId: string | null; taskType: string; agreement: RateAgreementLike; items: Resolved[] };
+  // Righe: una per progetto, tipo di lavoro, accordo e tariffa (le tariffe congelate dello stesso accordo possono
+  // differire se l'accordo è cambiato nel periodo)
+  type Group = { key: string; projectId: string | null; taskType: string; rate: AppliedRate; items: Resolved[] };
   const groups = new Map<string, Group>();
   for (const r of resolved) {
     const projectId = r.context.projectId ?? null;
     const taskType = r.context.taskType ?? "other";
-    const key = `${projectId ?? ""}|${taskType}|${r.agreement.id}`;
-    const group = groups.get(key) ?? { key, projectId, taskType, agreement: r.agreement, items: [] };
+    const key = `${projectId ?? ""}|${taskType}|${r.rate.agreementId ?? r.rate.name}|${Number(r.rate.hourlyRate)}`;
+    const group = groups.get(key) ?? { key, projectId, taskType, rate: r.rate, items: [] };
     group.items.push(r);
     groups.set(key, group);
   }
@@ -281,14 +336,14 @@ export async function planTimesheetOrder(input: TimesheetOrderInput, deps: Times
     (a, b) =>
       projectName(a.projectId).localeCompare(projectName(b.projectId), "it") ||
       (TASK_TYPE_LABELS[a.taskType] ?? a.taskType).localeCompare(TASK_TYPE_LABELS[b.taskType] ?? b.taskType, "it") ||
-      Number(b.agreement.hourlyRate) - Number(a.agreement.hourlyRate),
+      Number(b.rate.hourlyRate) - Number(a.rate.hourlyRate),
   );
 
   let subtotalCents = 0;
   const lines: PlannedLine[] = ordered.map((g, index) => {
     const minutes = g.items.reduce((sum, r) => sum + (r.entry.duration ?? 0), 0);
     const hours = Math.round((minutes / 60) * 100) / 100;
-    const rate = Number(g.agreement.hourlyRate);
+    const rate = Number(g.rate.hourlyRate);
     const lineCents = toCents(hours * rate);
     subtotalCents += lineCents;
     const first = new Date(g.items[0].entry.startTime);
@@ -306,10 +361,12 @@ export async function planTimesheetOrder(input: TimesheetOrderInput, deps: Times
       taskId: taskIds.length === 1 ? taskIds[0] : null,
       humanResourceId: resourceIds.length === 1 ? resourceIds[0] : null,
       taskType: g.taskType,
-      rateAgreementId: g.agreement.id,
+      rateAgreementId: g.rate.agreementId,
       workDate: first,
       timeEntryIds: g.items.map((r) => r.entry.id),
-      notes: `Tariffa dall'accordo «${g.agreement.name}»`,
+      notes: g.items.every((r) => r.rate.frozen)
+        ? `Tariffa congelata alla registrazione dall'accordo «${g.rate.name}»`
+        : `Tariffa dall'accordo «${g.rate.name}»`,
     };
   });
 
@@ -327,6 +384,7 @@ export async function planTimesheetOrder(input: TimesheetOrderInput, deps: Times
       taxes: money(taxesCents),
       total: money(subtotalCents + taxesCents),
       lines,
+      excludedTimeEntryIds,
     },
   };
 }

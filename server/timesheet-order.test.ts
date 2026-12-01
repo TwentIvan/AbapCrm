@@ -30,6 +30,12 @@ const entry = (n: number, over: Partial<TimeEntryLike> = {}): TimeEntryLike => (
   duration: 60,
   isRunning: false,
   salesOrderItemId: null,
+  isBillable: true,
+  approvalStatus: "approved",
+  billRate: null,
+  billRateCurrency: null,
+  rateAgreementId: null,
+  ratePartnerId: null,
   ...over,
 });
 
@@ -263,5 +269,72 @@ describe("planTimesheetOrder", () => {
     );
     expect(r).toMatchObject({ ok: true, plan: { vatRate: 10, taxes: "8.00", description: "Servizi a ore" } });
     if (r.ok) expect(r.plan.lines[0].timeEntryIds).toEqual([E(1)]);
+  });
+});
+
+describe("planTimesheetOrder: ore fatturabili, approvate e tariffa congelata (voce 413)", () => {
+  it("esclude senza errore le ore non fatturabili e le riporta", async () => {
+    const entries = [entry(1), entry(2, { isBillable: false, approvalStatus: "draft" })];
+    const r = await planTimesheetOrder({ timeEntryIds: entries.map((e) => e.id), partnerId: PARTNER }, deps({ entries }));
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    expect(r.plan.excludedTimeEntryIds).toEqual([E(2)]);
+    expect(r.plan.lines.flatMap((l) => l.timeEntryIds)).toEqual([E(1)]);
+    expect(r.plan.subtotal).toBe("80.00");
+  });
+
+  it("422 se nessuna ora è fatturabile", async () => {
+    const entries = [entry(1, { isBillable: false })];
+    const r = await planTimesheetOrder({ timeEntryIds: [E(1)], partnerId: PARTNER }, deps({ entries }));
+    expect(r).toMatchObject({ ok: false, status: 422, body: { excludedTimeEntryIds: [E(1)] } });
+  });
+
+  it("409 con l'elenco se un'ora fatturabile non è approvata", async () => {
+    const entries = [entry(1), entry(2, { approvalStatus: "submitted" }), entry(3, { approvalStatus: "rejected" })];
+    const r = await planTimesheetOrder({ timeEntryIds: entries.map((e) => e.id), partnerId: PARTNER }, deps({ entries }));
+    expect(r).toMatchObject({
+      ok: false,
+      status: 409,
+      body: { notApproved: [{ timeEntryId: E(2), approvalStatus: "submitted" }, { timeEntryId: E(3), approvalStatus: "rejected" }] },
+    });
+  });
+
+  it("un'ora non fatturabile e non approvata non blocca l'ordine", async () => {
+    const entries = [entry(1), entry(2, { isBillable: false, approvalStatus: "draft" })];
+    const r = await planTimesheetOrder({ timeEntryIds: entries.map((e) => e.id), partnerId: PARTNER }, deps({ entries }));
+    expect(r.ok).toBe(true);
+  });
+
+  it("usa la tariffa congelata per lo stesso cliente anche se l'accordo è cambiato", async () => {
+    const entries = [
+      entry(1, { billRate: "70.00", billRateCurrency: "EUR", rateAgreementId: "a-partner", ratePartnerId: PARTNER }),
+      entry(2, { billRate: "75.00", billRateCurrency: "EUR", rateAgreementId: "a-partner", ratePartnerId: PARTNER }),
+    ];
+    const r = await planTimesheetOrder({ timeEntryIds: entries.map((e) => e.id), partnerId: PARTNER }, deps({ entries }));
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    // Oggi l'accordo vale 80: le ore restano a 70 e 75, in due righe distinte.
+    expect(r.plan.lines.map((l) => [l.unitPrice, l.timeEntryIds, l.rateAgreementId])).toEqual([
+      ["75.00", [E(2)], "a-partner"],
+      ["70.00", [E(1)], "a-partner"],
+    ]);
+    expect(r.plan.lines[0].notes).toContain("congelata");
+    expect(r.plan.subtotal).toBe("145.00");
+  });
+
+  it("tariffa congelata per un altro cliente: si risolve dall'accordo del cliente dell'ordine", async () => {
+    const entries = [entry(1, { billRate: "50.00", billRateCurrency: "EUR", rateAgreementId: "x", ratePartnerId: "other-partner" })];
+    const r = await planTimesheetOrder({ timeEntryIds: [E(1)], partnerId: PARTNER }, deps({ entries }));
+    expect(r).toMatchObject({ ok: true, plan: { subtotal: "80.00", lines: [{ unitPrice: "80.00", rateAgreementId: "a-partner" }] } });
+  });
+
+  it("tariffa congelata di un accordo eliminato: resta valida, senza accordo collegato", async () => {
+    const entries = [entry(1, { billRate: "65.00", billRateCurrency: "EUR", rateAgreementId: null, ratePartnerId: PARTNER })];
+    const r = await planTimesheetOrder({ timeEntryIds: [E(1)], partnerId: PARTNER }, deps({ entries, agreements: [] }));
+    expect(r).toMatchObject({ ok: true, plan: { lines: [{ unitPrice: "65.00", rateAgreementId: null }] } });
+  });
+
+  it("la doppia fatturazione si controlla solo sulle ore fatturabili", async () => {
+    const entries = [entry(1), entry(2, { isBillable: false, salesOrderItemId: "old-item" })];
+    const r = await planTimesheetOrder({ timeEntryIds: entries.map((e) => e.id), partnerId: PARTNER }, deps({ entries }));
+    expect(r.ok).toBe(true);
   });
 });
