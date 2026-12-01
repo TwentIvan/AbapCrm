@@ -23,7 +23,7 @@ function operations(doc: ReturnType<typeof buildTokenOpenApi>) {
 
 /** Le route dichiarate nei sorgenti del server, lette dal testo (senza avviare il database). */
 function sourceRoutes(): RegisteredRoute[] {
-  const files = ["routes.ts", "auth.ts", "api-token-routes.ts", "customer-invoice-routes.ts", "time-approval-routes.ts", "project-financials-routes.ts", "resource-planning-routes.ts"];
+  const files = ["routes.ts", "auth.ts", "api-token-routes.ts", "customer-invoice-routes.ts", "time-approval-routes.ts", "project-financials-routes.ts", "resource-planning-routes.ts", "project-plan-routes.ts"];
   const out: RegisteredRoute[] = [];
   for (const f of files) {
     const text = readFileSync(fileURLToPath(new URL(`./${f}`, import.meta.url)), "utf8");
@@ -244,6 +244,22 @@ describe("buildTokenOpenApi", () => {
         "get /api/resource-allocations",
         "post /api/resource-allocations",
         "delete /api/resource-allocations/{id}",
+      ]) {
+        expect(keys.has(key), key).toBe(true);
+      }
+    });
+
+    it("piano: dipendenze tra task, baseline e scostamento (voce 416)", () => {
+      const keys = new Set(ops.map((o) => `${o.method} ${o.path}`));
+      for (const key of [
+        "get /api/projects/{id}/plan",
+        "post /api/task-dependencies",
+        "patch /api/task-dependencies/{id}",
+        "delete /api/task-dependencies/{id}",
+        "get /api/projects/{id}/baselines",
+        "post /api/projects/{id}/baselines",
+        "get /api/projects/{id}/baselines/{baselineId}",
+        "delete /api/projects/{id}/baselines/{baselineId}",
       ]) {
         expect(keys.has(key), key).toBe(true);
       }

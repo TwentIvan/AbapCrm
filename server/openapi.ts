@@ -257,6 +257,28 @@ const OPERATION_DOCS: Record<string, OperationDoc> = {
   "PUT /api/resource-allocations/:id": { summary: "Modifica un'allocazione" },
   "DELETE /api/resource-allocations/:id": { summary: "Elimina un'allocazione" },
 
+  "GET /api/projects/:id/plan": {
+    summary: "Piano del progetto: sequenza dei task, task bloccati, dipendenze e scostamento dalla baseline",
+    description:
+      "Passata in avanti sui task in ordine di dipendenza (fine-inizio con ritardo in giorni di calendario): inizio e fine " +
+      "previsti, spostamento, violazioni della sequenza, task bloccati da predecessori non completati. Con una baseline: " +
+      "scostamento di date (fine prevista meno fine in baseline) e ore stimate per milestone e task.",
+    query: [{ name: "baselineId", description: "Baseline con cui confrontare (predefinita la più recente)" }],
+  },
+  "POST /api/task-dependencies": {
+    summary: "Collega due task dello stesso progetto (fine-inizio, ritardo in giorni)",
+    description: "predecessorTaskId, successorTaskId, lagDays (negativo = anticipo). 409 se il legame esiste già o crea un ciclo.",
+  },
+  "PATCH /api/task-dependencies/:id": { summary: "Modifica il ritardo in giorni di una dipendenza" },
+  "DELETE /api/task-dependencies/:id": { summary: "Elimina una dipendenza tra task" },
+  "GET /api/projects/:id/baselines": { summary: "Baseline del progetto, dalla più recente" },
+  "POST /api/projects/:id/baselines": {
+    summary: "Fotografa date e stime di milestone e task del progetto (baseline, di solito all'ordine)",
+    description: "name, note e salesOrderId facoltativi. 409 se il progetto non ha né milestone né task.",
+  },
+  "GET /api/projects/:id/baselines/:baselineId": { summary: "Baseline con le voci fotografate" },
+  "DELETE /api/projects/:id/baselines/:baselineId": { summary: "Elimina una baseline" },
+
   "GET /api/context-packs/:scopeType": { summary: "Context pack dell'ambito (senza id)" },
   "GET /api/context-packs/:scopeType/:scopeId": { summary: "Context pack di un'entità" },
   "PUT /api/context-packs/:scopeType": { summary: "Aggiorna il context pack dell'ambito (senza id)" },

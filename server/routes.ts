@@ -26,6 +26,8 @@ import { manualOrderStatusError } from "./customer-invoices";
 import { registerTimeApprovalRoutes } from "./time-approval-routes";
 import { registerProjectFinancialsRoutes } from "./project-financials-routes";
 import { projectFinancialsDbStore } from "./project-financials-store";
+import { registerProjectPlanRoutes } from "./project-plan-routes";
+import { projectPlanDbStore } from "./project-plan-store";
 import { registerResourcePlanningRoutes } from "./resource-planning-routes";
 import { resourcePlanningDbStore } from "./resource-planning-store";
 import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore } from "./time-billing-store";
@@ -586,6 +588,12 @@ export function registerRoutes(app: Express): Server {
 
   // Marginalità di progetto (voce 414), in sola lettura e aperta ai token. Registrate prima di /api/projects/:id.
   registerProjectFinancialsRoutes(app, projectFinancialsDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
+
+  // Dipendenze tra task e baseline del piano (voce 416), nel perimetro dell'organizzazione della richiesta.
+  registerProjectPlanRoutes(app, projectPlanDbStore, {
     isOrganizationMember: async (userId, organizationId) =>
       (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
   });
