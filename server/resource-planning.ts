@@ -539,7 +539,7 @@ export function computeResourcePlanner(input: PlanningInput, opts: PlannerOption
     const key = a.role!.trim().toLowerCase();
     if (!roleNames.has(key)) roleNames.set(key, a.role!.trim());
   }
-  const roles = [...roleNames.entries()].map(([key, role]) => {
+  const roles = Array.from(roleNames.entries()).map(([key, role]) => {
     const own = roleAllocations.filter((a) => a.role!.trim().toLowerCase() === key);
     const members = resources.filter((r) => sameRole(r.role, role));
     const ownDays = own.map((a) => {

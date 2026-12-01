@@ -23,7 +23,7 @@ function operations(doc: ReturnType<typeof buildTokenOpenApi>) {
 
 /** Le route dichiarate nei sorgenti del server, lette dal testo (senza avviare il database). */
 function sourceRoutes(): RegisteredRoute[] {
-  const files = ["routes.ts", "auth.ts", "api-token-routes.ts", "customer-invoice-routes.ts", "time-approval-routes.ts", "project-financials-routes.ts"];
+  const files = ["routes.ts", "auth.ts", "api-token-routes.ts", "customer-invoice-routes.ts", "time-approval-routes.ts", "project-financials-routes.ts", "resource-planning-routes.ts"];
   const out: RegisteredRoute[] = [];
   for (const f of files) {
     const text = readFileSync(fileURLToPath(new URL(`./${f}`, import.meta.url)), "utf8");
@@ -229,6 +229,24 @@ describe("buildTokenOpenApi", () => {
       const keys = new Set(ops.map((o) => `${o.method} ${o.path}`));
       expect(keys.has("get /api/projects/{id}/financials")).toBe(true);
       expect(keys.has("get /api/projects/batch-financials")).toBe(true);
+    });
+
+    it("pianificazione: planner, prima data, assenze, festività e allocazioni (voce 415)", () => {
+      const keys = new Set(ops.map((o) => `${o.method} ${o.path}`));
+      for (const key of [
+        "get /api/resource-planner",
+        "get /api/resource-planner/earliest-start",
+        "get /api/resource-time-off",
+        "post /api/resource-time-off",
+        "put /api/resource-time-off/{id}",
+        "get /api/organization-holidays",
+        "post /api/organization-holidays/national",
+        "get /api/resource-allocations",
+        "post /api/resource-allocations",
+        "delete /api/resource-allocations/{id}",
+      ]) {
+        expect(keys.has(key), key).toBe(true);
+      }
     });
 
     it("contiene le operazioni principali usate dagli agenti", () => {

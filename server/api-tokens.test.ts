@@ -90,6 +90,11 @@ describe("isDeniedForToken", () => {
     ["PUT", "/api/time-entries/abc"],
     ["GET", "/api/projects/abc/financials"],
     ["GET", "/api/projects/batch-financials"],
+    ["GET", "/api/resource-planner"],
+    ["GET", "/api/resource-planner/earliest-start"],
+    ["POST", "/api/resource-time-off"],
+    ["POST", "/api/organization-holidays/national"],
+    ["PUT", "/api/resource-allocations/abc"],
   ])("ammette %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(false);
   });
