@@ -154,6 +154,8 @@ export const projects = pgTable("projects", {
   progress: integer("progress").default(0).notNull(),
   estimatedEffort: integer("estimated_effort"), // in hours
   color: text("color").default("#3B82F6").notNull(), // Colore esadecimale per il progetto
+  // Ore fatturabili (voce 413): false per i progetti interni; le ore dei suoi task nascono non fatturabili.
+  isBillable: boolean("is_billable").default(true).notNull(),
   sourceMessageIds: text("source_message_ids").array().default([]), // IDs dei messaggi da cui è stato creato
   // Auto-rescheduling fields - updated automatically when task completion changes
   calculatedEndDate: timestamp("calculated_end_date"), // Predicted effective end date based on remaining work
@@ -192,6 +194,8 @@ export const tasks = pgTable("tasks", {
   status: taskStatusEnum("status").default("todo").notNull(),
   priority: taskPriorityEnum("priority").default("medium").notNull(),
   taskType: taskTypeEnum("task_type").default("other").notNull(), // Tipo di lavoro per accordi tariffari
+  // Ore fatturabili (voce 413): null = come il progetto; false per task interni o in garanzia.
+  isBillable: boolean("is_billable"),
   projectId: uuid("project_id").references(() => projects.id),
   milestoneId: uuid("milestone_id").references(() => projectMilestones.id), // Collegamento alla milestone
   parentTaskId: uuid("parent_task_id"), // Self-reference for task hierarchy
@@ -230,7 +234,9 @@ export const tasks = pgTable("tasks", {
 });
 
 export const recurrenceTypeEnum = pgEnum("recurrence_type", ["none", "daily", "weekly", "monthly", "yearly"]);
-export const timesheetStatusEnum = pgEnum("timesheet_status", ["draft", "to_send", "sent", "invoiced"]);
+export const timesheetStatusEnum = pgEnum("timesheet_status", ["draft", "to_send", "sent", "invoiced", "approved"]);
+// Approvazione delle ore (voce 413): bozza, inviata al cliente, approvata, rifiutata.
+export const timeApprovalStatusEnum = pgEnum("time_approval_status", ["draft", "submitted", "approved", "rejected"]);
 
 // Planning Windows - Multiple planning periods for a project with recurrence support
 export const planningWindows = pgTable("planning_windows", {
@@ -496,6 +502,19 @@ export const timeEntries = pgTable("time_entries", {
   // server/db.ts: qui senza .references() perché sales_order_items è dichiarata più sotto e il riferimento in avanti
   // renderebbe ciclici i tipi delle tabelle).
   salesOrderItemId: uuid("sales_order_item_id"),
+  // Voce 413. Fatturabile: alla creazione dal task (o dal progetto), modificabile finché l'ora non è approvata.
+  isBillable: boolean("is_billable").default(true).notNull(),
+  approvalStatus: timeApprovalStatusEnum("approval_status").default("draft").notNull(),
+  approvedAt: timestamp("approved_at"),
+  // Tariffa e costo congelati alla chiusura dell'ora (accordo valido quel giorno per il cliente del progetto, costo
+  // orario della risorsa): i consuntivi non cambiano se l'accordo cambia dopo. Si ricalcolano solo se cambiano task
+  // o data dell'ora. rate_agreement_id con FK ON DELETE SET NULL in server/db.ts.
+  billRate: decimal("bill_rate", { precision: 10, scale: 2 }),
+  billRateCurrency: text("bill_rate_currency"),
+  rateAgreementId: uuid("rate_agreement_id"),
+  ratePartnerId: uuid("rate_partner_id"), // Cliente per cui la tariffa è stata risolta
+  costRate: decimal("cost_rate", { precision: 10, scale: 2 }),
+  ratesFrozenAt: timestamp("rates_frozen_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 }, (t) => ({
@@ -672,6 +691,11 @@ export const timesheets = pgTable("timesheets", {
   groupSnapshots: text("group_overrides").notNull(), // JSON con snapshot statici dei gruppi {groupKey: {name, duration, entries, ...}}
   totalDuration: integer("total_duration").notNull(), // Durata totale in minuti
   totalEntries: integer("total_entries").notNull(), // Numero totale entry
+  // Approvazione del cliente (voce 413): data, nome di chi approva e utente che l'ha registrata; nota del rifiuto.
+  approvedAt: timestamp("approved_at"),
+  approvedByName: text("approved_by_name"),
+  approvedByUserId: uuid("approved_by_user_id").references(() => users.id),
+  approvalNote: text("approval_note"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -919,6 +943,8 @@ export const humanResources = pgTable("human_resources", {
   
   // Tariffa base della risorsa (può essere sovrascritta dagli accordi)
   baseHourlyRate: decimal("base_hourly_rate", { precision: 10, scale: 2 }),
+  // Costo orario interno (voce 413): congelato sulle ore alla loro chiusura per il consuntivo dei costi.
+  hourlyCost: decimal("hourly_cost", { precision: 10, scale: 2 }),
   
   // Disponibilità
   isActive: boolean("is_active").default(true).notNull(),
@@ -1989,6 +2015,15 @@ export const insertTimeEntrySchema = createInsertSchema(timeEntries).omit({
   updatedAt: true,
   duration: true,
   salesOrderItemId: true, // Lo imposta solo la conversione in ordine
+  // Voce 413: stato di approvazione e tariffe congelate li gestisce solo il server.
+  approvalStatus: true,
+  approvedAt: true,
+  billRate: true,
+  billRateCurrency: true,
+  rateAgreementId: true,
+  ratePartnerId: true,
+  costRate: true,
+  ratesFrozenAt: true,
 });
 
 export const insertProposalSchema = createInsertSchema(proposals).omit({
@@ -2119,6 +2154,11 @@ export const insertTimesheetSchema = createInsertSchema(timesheets).omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  // Voce 413: l'approvazione si registra solo da POST /api/timesheets/:id/approve.
+  approvedAt: true,
+  approvedByName: true,
+  approvedByUserId: true,
+  approvalNote: true,
 });
 
 export type TimeEntry = typeof timeEntries.$inferSelect;

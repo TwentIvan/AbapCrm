@@ -631,6 +631,42 @@ export async function runStartupMigrations(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS "customer_payments_invoice_idx" ON "customer_payments" ("customer_invoice_id");
     `);
 
+    // Ore fatturabili, approvazione e tariffa congelata (voce 413). Additiva e idempotente.
+    // ADD VALUE a parte: un nuovo valore di enum non si può usare nella stessa transazione che lo aggiunge.
+    await safeMigrate('timesheet_status_approved', `
+      ALTER TYPE "timesheet_status" ADD VALUE IF NOT EXISTS 'approved';
+    `);
+    await safeMigrate('time_entries_billing_and_approval', `
+      DO $$ BEGIN
+        CREATE TYPE "time_approval_status" AS ENUM ('draft', 'submitted', 'approved', 'rejected');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "is_billable" boolean NOT NULL DEFAULT true;
+      ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "is_billable" boolean;
+      ALTER TABLE "human_resources" ADD COLUMN IF NOT EXISTS "hourly_cost" numeric(10, 2);
+
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "is_billable" boolean NOT NULL DEFAULT true;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "approval_status" "time_approval_status" NOT NULL DEFAULT 'draft';
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "approved_at" timestamp;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "bill_rate" numeric(10, 2);
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "bill_rate_currency" text;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "rate_agreement_id" uuid
+        REFERENCES "rate_agreements"("id") ON DELETE SET NULL;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "rate_partner_id" uuid;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "cost_rate" numeric(10, 2);
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "rates_frozen_at" timestamp;
+      CREATE INDEX IF NOT EXISTS "time_entries_approval_idx" ON "time_entries" ("organization_id", "approval_status");
+
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approved_at" timestamp;
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approved_by_name" text;
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approved_by_user_id" uuid REFERENCES "users"("id");
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approval_note" text;
+
+      -- Le ore già ordinate prima della voce 413 erano state accettate: risultano approvate.
+      UPDATE "time_entries" SET "approval_status" = 'approved', "approved_at" = COALESCE("approved_at", "updated_at")
+        WHERE "sales_order_item_id" IS NOT NULL AND "approval_status" = 'draft';
+    `);
+
     client.release();
     return true;
   } catch (error) {
