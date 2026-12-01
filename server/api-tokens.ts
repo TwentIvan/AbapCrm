@@ -86,6 +86,8 @@ const WRITE_ONLY_DENIED_PREFIXES = ["/api/organizations", "/api/mcp/catalog"];
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const HUBUP_JOB_RESULT_PATTERN = /^\/api\/hubup\/jobs\/[^/]+\/result(\/|$)/;
 const SAP_CREDENTIALS_PATTERN = /^\/api\/sap-systems\/[^/]+\/credentials(\/|$)/;
+// Fatture attive (voce 412): un token legge e prepara bozze, ma emettere o annullare spetta all'utente.
+const CUSTOMER_INVOICE_USER_ONLY_PATTERN = /^\/api\/customer-invoices\/[^/]+\/(issue|cancel)(\/|$)/;
 
 function matchesPrefix(path: string, prefix: string): boolean {
   return path === prefix || path.startsWith(prefix + "/");
@@ -97,6 +99,7 @@ export function isDeniedForToken(method: string, rawPath: string): boolean {
   const path = rawPath.toLowerCase();
   if (DENIED_PREFIXES.some((p) => matchesPrefix(path, p))) return true;
   if (SAP_CREDENTIALS_PATTERN.test(path)) return true;
+  if (CUSTOMER_INVOICE_USER_ONLY_PATTERN.test(path)) return true;
   // Esito dei job del companion: l'attore è risolto da `resolveHubupActor`, che accetta qualunque utente autenticato.
   if (HUBUP_JOB_RESULT_PATTERN.test(path)) return true;
   if (

@@ -274,7 +274,8 @@ export async function planDraftInvoice(
   const requested = new Map<string, BillingCap>();
   let subtotal = 0;
   let tax = 0;
-  for (const [index, line] of input.lines.entries()) {
+  for (let index = 0; index < input.lines.length; index++) {
+    const line = input.lines[index];
     const n = index + 1;
     if (line.salesOrderItemId && line.milestoneId) {
       return fail(400, `Riga ${n}: una riga fattura una riga d'ordine oppure una milestone, non entrambe`);
