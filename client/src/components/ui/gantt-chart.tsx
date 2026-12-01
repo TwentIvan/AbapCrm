@@ -1,18 +1,21 @@
-import { useState, useRef } from "react";
+import { useState, useRef, useLayoutEffect } from "react";
 import { ProjectMilestone, Task } from "@shared/schema";
 import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, Lock } from "lucide-react";
+import type { GanttPlanOverlay } from "@/lib/project-plan";
 
 interface GanttChartProps {
   milestones: ProjectMilestone[];
   projects: Array<{ id: string; name: string }>;
   tasks?: Task[];
+  /** Dipendenze tra task, task bloccati e baseline (voce 416). */
+  plan?: GanttPlanOverlay;
   onMilestoneClick?: (milestone: ProjectMilestone) => void;
   onMilestoneUpdate?: (id: string, startDate: string, endDate: string) => void;
 }
 
-export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick, onMilestoneUpdate }: GanttChartProps) {
+export function GanttChart({ milestones, projects, tasks = [], plan, onMilestoneClick, onMilestoneUpdate }: GanttChartProps) {
   const [dragState, setDragState] = useState<{ 
     id: string; 
     type: 'move' | 'resize-start' | 'resize-end';
@@ -25,6 +28,43 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
   } | null>(null);
   const [expandedOwners, setExpandedOwners] = useState<Set<string>>(new Set());
   const containerRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [links, setLinks] = useState<Array<{ id: string; d: string; conflict: boolean }>>([]);
+
+  // Legami fine-inizio disegnati sopra il Gantt: dalla fine della barra del predecessore all'inizio del successore,
+  // misurati sulle barre effettivamente visibili (righe espanse o compresse).
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const deps = plan?.dependencies ?? [];
+    if (!root || deps.length === 0) {
+      setLinks((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    const compute = () => {
+      const base = root.getBoundingClientRect();
+      const rectOf = (id: string) => root.querySelector(`[data-gantt-task="${id}"]`)?.getBoundingClientRect();
+      const next: Array<{ id: string; d: string; conflict: boolean }> = [];
+      for (const dep of deps) {
+        const a = rectOf(dep.predecessorTaskId);
+        const b = rectOf(dep.successorTaskId);
+        if (!a || !b) continue;
+        const x1 = a.right - base.left;
+        const y1 = a.top + a.height / 2 - base.top;
+        const x2 = b.left - base.left;
+        const y2 = b.top + b.height / 2 - base.top;
+        const d = x2 - x1 >= 12
+          ? `M ${x1} ${y1} H ${(x1 + x2) / 2} V ${y2} H ${x2}`
+          : `M ${x1} ${y1} h 6 V ${(y1 + y2) / 2} H ${x2 - 6} V ${y2} H ${x2}`;
+        next.push({ id: dep.id, d, conflict: !!plan?.tasks[dep.successorTaskId]?.violatesSequence });
+      }
+      // Solo se cambiano: evita un nuovo render (e un nuovo calcolo) a ogni misura identica.
+      setLinks((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+    };
+    compute();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(compute) : null;
+    observer?.observe(root);
+    return () => observer?.disconnect();
+  }, [plan, expandedOwners, dragState, milestones, tasks]);
 
   const toggleOwnerExpansion = (key: string) => {
     setExpandedOwners(prev => {
@@ -146,6 +186,12 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
       dateToDay(new Date(t.dueDate!).toISOString().split('T')[0])
     ])
   ];
+  if (plan) {
+    for (const b of Object.values(plan.baseline)) {
+      if (b.start) allDays.push(dateToDay(b.start));
+      if (b.end) allDays.push(dateToDay(b.end));
+    }
+  }
   const minDay = Math.min(...allDays);
   const maxDay = Math.max(...allDays);
   const totalDays = maxDay - minDay + 1;
@@ -242,6 +288,78 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
     await onMilestoneUpdate?.(dragState.id, finalStartStr, finalEndStr);
   };
 
+  const taskStatusColors: Record<string, string> = {
+    todo: "bg-gray-400 dark:bg-gray-600",
+    in_progress: "bg-primary dark:bg-primary",
+    review: "bg-yellow-500 dark:bg-yellow-600",
+    completed: "bg-success dark:bg-success"
+  };
+
+  // Barra di baseline sottile sotto la barra corrente (date fotografate nella baseline del progetto).
+  const baselineBar = (key: string, offsetPx: number) => {
+    const b = plan?.baseline[key];
+    if (!b?.start || !b?.end) return null;
+    const rawLeft = getPosition(b.start);
+    const left = clampPosition(rawLeft);
+    const width = clampWidth(rawLeft, getWidth(b.start, b.end));
+    return (
+      <div
+        className="absolute h-1 rounded-full bg-slate-500/60 dark:bg-slate-300/60 pointer-events-none"
+        style={{ left: `${left}%`, width: `${width}%`, top: `calc(50% + ${offsetPx}px)`, zIndex: 7 }}
+        title={`Baseline: ${formatDateStr(b.start, 'long')} → ${formatDateStr(b.end, 'long')}`}
+        data-testid={`gantt-baseline-${key}`}
+      />
+    );
+  };
+
+  // Barra del task con sovrapposizione per risorsa, stato di blocco, violazione della sequenza e baseline.
+  const renderTaskBar = (task: Task, overlaps: Map<string, boolean>) => {
+    const taskStartStr = new Date(task.startDate!).toISOString().split('T')[0];
+    const taskEndStr = new Date(task.dueDate!).toISOString().split('T')[0];
+    const taskStartPos = getPosition(taskStartStr);
+    const taskWidth = getWidth(taskStartStr, taskEndStr);
+    const clampedTaskStartPos = clampPosition(taskStartPos);
+    const clampedTaskWidth = clampWidth(taskStartPos, taskWidth);
+    const hasOverlap = overlaps.get(task.id) || false;
+    const info = plan?.tasks[task.id];
+    const notes = [
+      info?.blocked ? `Bloccato da: ${info.blockedByTitles.join(", ")}` : null,
+      info?.violatesSequence && info.earliestStart
+        ? `Può iniziare dal ${formatDateStr(info.earliestStart, 'long')} (fine prevista ${info.forecastEnd ? formatDateStr(info.forecastEnd, 'long') : "—"})`
+        : null,
+    ].filter(Boolean);
+
+    return (
+      <>
+        <div
+          data-gantt-task={task.id}
+          className={`absolute top-1/2 -translate-y-1/2 h-5 rounded ${taskStatusColors[task.status || "todo"]} ${info?.blocked ? "ring-2 ring-orange-500 ring-offset-1" : ""}`}
+          style={{
+            left: `${clampedTaskStartPos}%`,
+            width: `${clampedTaskWidth}%`,
+            zIndex: 8
+          }}
+          title={[`${task.title} - ${formatDateStr(taskStartStr, 'long')} → ${formatDateStr(taskEndStr, 'long')}`, ...notes].join("\n")}
+        >
+          {info?.blocked && <Lock className="h-3 w-3 text-white absolute left-1 top-1/2 -translate-y-1/2" />}
+        </div>
+        {(hasOverlap || info?.violatesSequence) && (
+          <div
+            className="absolute top-1/2 -translate-y-1/2 h-5 rounded pointer-events-none"
+            style={{
+              left: `${clampedTaskStartPos}%`,
+              width: `${clampedTaskWidth}%`,
+              background: 'repeating-linear-gradient(45deg, rgba(239, 68, 68, 0.6), rgba(239, 68, 68, 0.6) 8px, rgba(239, 68, 68, 0.4) 8px, rgba(239, 68, 68, 0.4) 16px)',
+              border: '3px solid rgb(239, 68, 68)',
+              zIndex: 11
+            }}
+          />
+        )}
+        {baselineBar(`task:${task.id}`, 12)}
+      </>
+    );
+  };
+
   const statusColors = {
     planned: "bg-primary",
     in_progress: "bg-yellow-500",
@@ -264,7 +382,37 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
   }, {} as Record<string, ProjectMilestone[]>);
 
   return (
-    <div className="space-y-8">
+    <div ref={rootRef} className="space-y-8 relative">
+      {links.length > 0 && (
+        <svg className="absolute inset-0 w-full h-full pointer-events-none overflow-visible" style={{ zIndex: 30 }} data-testid="gantt-dependency-links">
+          <defs>
+            <marker id="gantt-dep-arrow" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L7,3 z" fill="rgb(71, 85, 105)" />
+            </marker>
+            <marker id="gantt-dep-arrow-conflict" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto" markerUnits="strokeWidth">
+              <path d="M0,0 L0,6 L7,3 z" fill="rgb(239, 68, 68)" />
+            </marker>
+          </defs>
+          {links.map((l) => (
+            <path
+              key={l.id}
+              d={l.d}
+              fill="none"
+              stroke={l.conflict ? "rgb(239, 68, 68)" : "rgb(71, 85, 105)"}
+              strokeWidth="1.5"
+              markerEnd={`url(#${l.conflict ? "gantt-dep-arrow-conflict" : "gantt-dep-arrow"})`}
+            />
+          ))}
+        </svg>
+      )}
+      {plan && (
+        <div className="flex flex-wrap gap-4 text-xs text-muted-foreground" data-testid="gantt-plan-legend">
+          <span className="flex items-center gap-1"><span className="inline-block w-6 h-0.5 bg-slate-600" /> dipendenza fine-inizio</span>
+          <span className="flex items-center gap-1"><span className="inline-block w-6 h-0.5 bg-red-500" /> sequenza non rispettata</span>
+          <span className="flex items-center gap-1"><span className="inline-block w-6 h-1 rounded-full bg-slate-500/60" /> baseline</span>
+          <span className="flex items-center gap-1"><Lock className="h-3 w-3 text-orange-500" /> bloccato da un predecessore</span>
+        </div>
+      )}
       <div className="relative pl-48">
         <div className="flex justify-between text-sm font-medium text-muted-foreground mb-2">
           <span>{formatDateStr(minDateStr, 'long')}</span>
@@ -350,13 +498,6 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
                     compareDates(startStr, prereqEndStr) <= 0;
 
                   const milestoneTasksByOwner = tasksByMilestoneAndOwner[milestone.id] || {};
-
-                  const taskStatusColors: Record<string, string> = {
-                    todo: "bg-gray-400 dark:bg-gray-600",
-                    in_progress: "bg-primary dark:bg-primary",
-                    review: "bg-yellow-500 dark:bg-yellow-600",
-                    completed: "bg-success dark:bg-success"
-                  };
 
                   const milestoneRow = (
                     <div key={milestone.id} className="gantt-row relative h-16">
@@ -476,6 +617,7 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
                           >
                             {formatDateStr(startStr)} - {formatDateStr(endStr)}
                           </div>
+                          {baselineBar(`milestone:${milestone.id}`, 22)}
                         </div>
                       </div>
                     </div>
@@ -521,76 +663,16 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
                           </div>
 
                           <div className="flex-1 relative h-10">
-                            {!isExpanded && ownerTasks.map((task) => {
-                              const taskStartStr = new Date(task.startDate!).toISOString().split('T')[0];
-                              const taskEndStr = new Date(task.dueDate!).toISOString().split('T')[0];
-                              const taskStartPos = getPosition(taskStartStr);
-                              const taskWidth = getWidth(taskStartStr, taskEndStr);
-                              const clampedTaskStartPos = clampPosition(taskStartPos);
-                              const clampedTaskWidth = clampWidth(taskStartPos, taskWidth);
-                              const hasOverlap = overlaps.get(task.id) || false;
-
-                              return (
-                                <div key={task.id} className="relative">
-                                  <div
-                                    className={`absolute top-1/2 -translate-y-1/2 h-5 rounded ${taskStatusColors[task.status || "todo"]}`}
-                                    style={{
-                                      left: `${clampedTaskStartPos}%`,
-                                      width: `${clampedTaskWidth}%`,
-                                      zIndex: 8
-                                    }}
-                                    title={`${task.title} - ${formatDateStr(taskStartStr, 'long')} → ${formatDateStr(taskEndStr, 'long')}`}
-                                  />
-                                  {hasOverlap && (
-                                    <div
-                                      className="absolute top-1/2 -translate-y-1/2 h-5 rounded pointer-events-none"
-                                      style={{
-                                        left: `${clampedTaskStartPos}%`,
-                                        width: `${clampedTaskWidth}%`,
-                                        background: 'repeating-linear-gradient(45deg, rgba(239, 68, 68, 0.6), rgba(239, 68, 68, 0.6) 8px, rgba(239, 68, 68, 0.4) 8px, rgba(239, 68, 68, 0.4) 16px)',
-                                        border: '3px solid rgb(239, 68, 68)',
-                                        zIndex: 11
-                                      }}
-                                    />
-                                  )}
-                                </div>
-                              );
-                            })}
-                            {isExpanded && firstTask && (() => {
-                              const taskStartStr = new Date(firstTask.startDate!).toISOString().split('T')[0];
-                              const taskEndStr = new Date(firstTask.dueDate!).toISOString().split('T')[0];
-                              const taskStartPos = getPosition(taskStartStr);
-                              const taskWidth = getWidth(taskStartStr, taskEndStr);
-                              const clampedTaskStartPos = clampPosition(taskStartPos);
-                              const clampedTaskWidth = clampWidth(taskStartPos, taskWidth);
-                              const hasOverlap = overlaps.get(firstTask.id) || false;
-
-                              return (
-                                <div className="relative">
-                                  <div
-                                    className={`absolute top-1/2 -translate-y-1/2 h-5 rounded ${taskStatusColors[firstTask.status || "todo"]}`}
-                                    style={{
-                                      left: `${clampedTaskStartPos}%`,
-                                      width: `${clampedTaskWidth}%`,
-                                      zIndex: 8
-                                    }}
-                                    title={`${firstTask.title} - ${formatDateStr(taskStartStr, 'long')} → ${formatDateStr(taskEndStr, 'long')}`}
-                                  />
-                                  {hasOverlap && (
-                                    <div
-                                      className="absolute top-1/2 -translate-y-1/2 h-5 rounded pointer-events-none"
-                                      style={{
-                                        left: `${clampedTaskStartPos}%`,
-                                        width: `${clampedTaskWidth}%`,
-                                        background: 'repeating-linear-gradient(45deg, rgba(239, 68, 68, 0.6), rgba(239, 68, 68, 0.6) 8px, rgba(239, 68, 68, 0.4) 8px, rgba(239, 68, 68, 0.4) 16px)',
-                                        border: '3px solid rgb(239, 68, 68)',
-                                        zIndex: 11
-                                      }}
-                                    />
-                                  )}
-                                </div>
-                              );
-                            })()}
+                            {!isExpanded && ownerTasks.map((task) => (
+                              <div key={task.id} className="relative">
+                                {renderTaskBar(task, overlaps)}
+                              </div>
+                            ))}
+                            {isExpanded && firstTask && (
+                              <div className="relative">
+                                {renderTaskBar(firstTask, overlaps)}
+                              </div>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -600,51 +682,21 @@ export function GanttChart({ milestones, projects, tasks = [], onMilestoneClick,
                       return [ownerHeaderRow];
                     }
 
-                    const expandedTaskRows = remainingTasks.map((task) => {
-                      const taskStartStr = new Date(task.startDate!).toISOString().split('T')[0];
-                      const taskEndStr = new Date(task.dueDate!).toISOString().split('T')[0];
-                      const taskStartPos = getPosition(taskStartStr);
-                      const taskWidth = getWidth(taskStartStr, taskEndStr);
-                      const clampedTaskStartPos = clampPosition(taskStartPos);
-                      const clampedTaskWidth = clampWidth(taskStartPos, taskWidth);
-                      const hasOverlap = overlaps.get(task.id) || false;
-
-                      return (
-                        <div key={task.id} className="gantt-row relative h-8 ml-4">
-                          <div className="flex items-center gap-4">
-                            <div className="w-44 flex-shrink-0 pl-4">
-                              <div className="text-xs truncate text-muted-foreground">
-                                {task.title}
-                              </div>
-                            </div>
-
-                            <div className="flex-1 relative h-8">
-                              <div
-                                className={`absolute top-1/2 -translate-y-1/2 h-5 rounded ${taskStatusColors[task.status || "todo"]}`}
-                                style={{
-                                  left: `${clampedTaskStartPos}%`,
-                                  width: `${clampedTaskWidth}%`,
-                                  zIndex: 8
-                                }}
-                                title={`${task.title} - ${formatDateStr(taskStartStr, 'long')} → ${formatDateStr(taskEndStr, 'long')}`}
-                              />
-                              {hasOverlap && (
-                                <div
-                                  className="absolute top-1/2 -translate-y-1/2 h-5 rounded pointer-events-none"
-                                  style={{
-                                    left: `${clampedTaskStartPos}%`,
-                                    width: `${clampedTaskWidth}%`,
-                                    background: 'repeating-linear-gradient(45deg, rgba(239, 68, 68, 0.6), rgba(239, 68, 68, 0.6) 8px, rgba(239, 68, 68, 0.4) 8px, rgba(239, 68, 68, 0.4) 16px)',
-                                    border: '3px solid rgb(239, 68, 68)',
-                                    zIndex: 11
-                                  }}
-                                />
-                              )}
+                    const expandedTaskRows = remainingTasks.map((task) => (
+                      <div key={task.id} className="gantt-row relative h-8 ml-4">
+                        <div className="flex items-center gap-4">
+                          <div className="w-44 flex-shrink-0 pl-4">
+                            <div className="text-xs truncate text-muted-foreground">
+                              {task.title}
                             </div>
                           </div>
+
+                          <div className="flex-1 relative h-8">
+                            {renderTaskBar(task, overlaps)}
+                          </div>
                         </div>
-                      );
-                    });
+                      </div>
+                    ));
 
                     return [ownerHeaderRow, ...expandedTaskRows];
                   });

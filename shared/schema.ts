@@ -1708,6 +1708,51 @@ export type ResourceTimeOff = typeof resourceTimeOff.$inferSelect;
 export type OrganizationHoliday = typeof organizationHolidays.$inferSelect;
 export type ResourceAllocation = typeof resourceAllocations.$inferSelect;
 
+// Dipendenze tra task (voce 416): il successore parte dopo la fine del predecessore più il ritardo in giorni
+// (negativo = anticipo). Solo fine-inizio; predecessore e successore dello stesso progetto, senza cicli.
+export const taskDependencies = pgTable("task_dependencies", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  predecessorTaskId: uuid("predecessor_task_id").references(() => tasks.id, { onDelete: "cascade" }).notNull(),
+  successorTaskId: uuid("successor_task_id").references(() => tasks.id, { onDelete: "cascade" }).notNull(),
+  type: text("type").default("finish_to_start").notNull(),
+  lagDays: integer("lag_days").default(0).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  pairUnique: uniqueIndex("task_dependencies_pair_idx").on(table.predecessorTaskId, table.successorTaskId),
+  successorIdx: index("task_dependencies_successor_idx").on(table.successorTaskId),
+}));
+
+// Fotografia del piano concordato (voce 416): date e stime di milestone e task al momento dell'ordine.
+// Le voci sono immutabili e servono a misurare lo scostamento del piano corrente.
+export interface ProjectBaselineItem {
+  kind: "milestone" | "task";
+  id: string;
+  name: string;
+  milestoneId: string | null;
+  startDate: string | null; // YYYY-MM-DD
+  endDate: string | null; // YYYY-MM-DD
+  estimatedHours: number | null;
+}
+
+export const projectBaselines = pgTable("project_baselines", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "cascade" }).notNull(),
+  salesOrderId: uuid("sales_order_id").references(() => salesOrders.id, { onDelete: "set null" }),
+  name: text("name").notNull(),
+  note: text("note"),
+  items: jsonb("items").$type<ProjectBaselineItem[]>().notNull(),
+  capturedAt: timestamp("captured_at").defaultNow().notNull(),
+}, (table) => ({
+  projectIdx: index("project_baselines_project_idx").on(table.organizationId, table.projectId),
+}));
+
+export type TaskDependency = typeof taskDependencies.$inferSelect;
+export type ProjectBaseline = typeof projectBaselines.$inferSelect;
+
 export const humanResourcesRelations = relations(humanResources, ({ one, many }) => ({
   user: one(users, { fields: [humanResources.userId], references: [users.id] }),
   linkedUser: one(users, { fields: [humanResources.linkedUserId], references: [users.id], relationName: "linkedUser" }),
