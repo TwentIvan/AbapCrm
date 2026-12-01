@@ -88,6 +88,8 @@ describe("isDeniedForToken", () => {
     ["POST", "/api/customer-invoices/abc/payments"],
     ["GET", "/api/time-entries/billability"],
     ["PUT", "/api/time-entries/abc"],
+    ["GET", "/api/projects/abc/financials"],
+    ["GET", "/api/projects/batch-financials"],
   ])("ammette %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(false);
   });

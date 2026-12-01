@@ -15,7 +15,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
-import { Edit, MessageSquare, MessageSquareText, History, Brain, Loader2, Trash2, Save, RefreshCw } from "lucide-react";
+import { Edit, MessageSquare, MessageSquareText, History, Brain, Loader2, Trash2, Save, RefreshCw, Euro } from "lucide-react";
+import ProjectFinancialsPanel from "@/components/project/project-financials-panel";
 import { useToast } from "@/hooks/use-toast";
 import type { Project } from "@shared/schema";
 
@@ -314,10 +315,14 @@ export default function ProjectFormContainer({
       {isEditing ? (
         // Editing mode with tabs (details, messages, history)
         <Tabs defaultValue="details" className="w-full">
-          <TabsList className="grid w-full grid-cols-5">
+          <TabsList className="grid w-full grid-cols-6">
             <TabsTrigger value="details" className="flex items-center space-x-2">
               <Edit className="h-4 w-4" />
               <span>Dettagli</span>
+            </TabsTrigger>
+            <TabsTrigger value="economia" className="flex items-center space-x-2" data-testid="tab-economia">
+              <Euro className="h-4 w-4" />
+              <span>Economia</span>
             </TabsTrigger>
             <TabsTrigger value="contesto-ai" className="flex items-center space-x-2" data-testid="tab-contesto-ai">
               <Brain className="h-4 w-4" />
@@ -345,6 +350,10 @@ export default function ProjectFormContainer({
             />
           </TabsContent>
           
+          <TabsContent value="economia" className="mt-6">
+            <ProjectFinancialsPanel projectId={(project as Project)?.id || ""} />
+          </TabsContent>
+
           <TabsContent value="contesto-ai" className="mt-6">
             <ContextPackPanel projectId={(project as Project)?.id || ""} />
           </TabsContent>
