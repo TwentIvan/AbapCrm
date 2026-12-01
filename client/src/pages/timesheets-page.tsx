@@ -16,7 +16,8 @@ import { Trash2, Clock, Calendar, Eye, List, Grid3X3, Building, Check } from "lu
 import { formatDistanceToNow } from "date-fns";
 import { it } from "date-fns/locale";
 import type { Timesheet, Project, Deal, Partner } from "@shared/schema";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, getCurrentOrganizationId } from "@/lib/queryClient";
+import { describeTimesheetOrderError } from "@/lib/timesheet-order-errors";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -233,24 +234,25 @@ export default function TimesheetsPage() {
         return;
       }
 
-      // Convert to sales order using the API endpoint
+      // Converte le ore in ordine: tariffe dagli accordi tariffari, IVA dell'organizzazione o del partner
+      const orgId = getCurrentOrganizationId();
       const salesOrderResponse = await fetch('/api/sales-orders/from-timesheet', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...(orgId ? { 'X-Organization-Id': orgId } : {}),
         },
         credentials: 'include',
         body: JSON.stringify({
           timeEntryIds: allTimeEntryIds,
           partnerId: project.clientId,
           description: `Ordine generato da Timesheet: ${timesheet.name}`,
-          hourlyRate: "50" // Default rate
         })
       });
 
       if (!salesOrderResponse.ok) {
-        const error = await salesOrderResponse.json();
-        throw new Error(error.error || 'Failed to create sales order');
+        const error = await salesOrderResponse.json().catch(() => ({}));
+        throw new Error(describeTimesheetOrderError(salesOrderResponse.status, error));
       }
 
       const salesOrder = await salesOrderResponse.json();
