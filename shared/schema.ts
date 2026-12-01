@@ -1650,6 +1650,64 @@ export const resourceAvailability = pgTable("resource_availability", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
+// Assenze, festività e allocazioni previsionali (voce 415). Date di calendario YYYY-MM-DD, estremi inclusi.
+export const timeOffTypeEnum = pgEnum("time_off_type", ["vacation", "leave", "sick", "training", "other"]);
+export const resourceAllocationStatusEnum = pgEnum("resource_allocation_status", ["tentative", "confirmed"]);
+
+// Ferie, permessi e indisponibilità della risorsa: tolte dalla capacità (giornata intera o ore al giorno).
+export const resourceTimeOff = pgTable("resource_time_off", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  humanResourceId: uuid("human_resource_id").references(() => humanResources.id, { onDelete: "cascade" }).notNull(),
+  startDate: date("start_date", { mode: "string" }).notNull(),
+  endDate: date("end_date", { mode: "string" }).notNull(),
+  type: timeOffTypeEnum("type").default("vacation").notNull(),
+  hoursPerDay: real("hours_per_day"), // null = giornata intera
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => ({
+  resourceIdx: index("resource_time_off_resource_idx").on(table.organizationId, table.humanResourceId),
+}));
+
+// Calendario delle festività dell'organizzazione: giorni non lavorativi per tutte le sue risorse.
+export const organizationHolidays = pgTable("organization_holidays", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  date: date("date", { mode: "string" }).notNull(),
+  name: text("name").notNull(),
+  recurring: boolean("recurring").default(false).notNull(), // stesso giorno e mese ogni anno
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  orgDateUnique: uniqueIndex("organization_holidays_org_date_idx").on(table.organizationId, table.date),
+}));
+
+// Prenotazione di una risorsa (o di un ruolo) su un progetto o su una trattativa: ore totali nel periodo.
+export const resourceAllocations = pgTable("resource_allocations", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  humanResourceId: uuid("human_resource_id").references(() => humanResources.id, { onDelete: "cascade" }),
+  role: text("role"), // in alternativa alla risorsa
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "cascade" }),
+  dealId: uuid("deal_id").references(() => deals.id, { onDelete: "cascade" }),
+  startDate: date("start_date", { mode: "string" }).notNull(),
+  endDate: date("end_date", { mode: "string" }).notNull(),
+  hours: decimal("hours", { precision: 8, scale: 2 }).notNull(),
+  status: resourceAllocationStatusEnum("status").default("tentative").notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => ({
+  orgIdx: index("resource_allocations_org_idx").on(table.organizationId, table.startDate),
+}));
+
+export type ResourceTimeOff = typeof resourceTimeOff.$inferSelect;
+export type OrganizationHoliday = typeof organizationHolidays.$inferSelect;
+export type ResourceAllocation = typeof resourceAllocations.$inferSelect;
+
 export const humanResourcesRelations = relations(humanResources, ({ one, many }) => ({
   user: one(users, { fields: [humanResources.userId], references: [users.id] }),
   linkedUser: one(users, { fields: [humanResources.linkedUserId], references: [users.id], relationName: "linkedUser" }),

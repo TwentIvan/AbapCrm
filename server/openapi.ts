@@ -201,6 +201,62 @@ const OPERATION_DOCS: Record<string, OperationDoc> = {
     ],
   },
 
+  "GET /api/resource-planner": {
+    summary: "Resource planner di squadra: capacità (meno festività e assenze), domanda da task e allocazioni, saturazione",
+    description:
+      "Vista per organizzazione (non per utente). Capacità = ore settimanali / 5 nei giorni lavorativi, meno festività " +
+      "dell'organizzazione e assenze. Domanda = ore residue dei task assegnati + allocazioni previsionali; quelle da " +
+      "trattativa pesate con la probabilità della fase. I task senza date sono nel contenitore «non pianificato».",
+    query: [
+      { name: "startDate", description: "Inizio (YYYY-MM-DD, incluso)" },
+      { name: "endDate", description: "Fine (YYYY-MM-DD, esclusa)" },
+      { name: "granularity", description: "day, week (predefinito) o month" },
+      { name: "scenario", description: "weighted (predefinito), confirmed o full (tutte le trattative aperte vinte)" },
+    ],
+  },
+  "GET /api/resource-planner/earliest-start": {
+    summary: "Quando posso iniziare un nuovo progetto: prima data con capacità libera sufficiente, per risorsa",
+    query: [
+      { name: "hoursPerWeek", description: "Ore settimanali richieste" },
+      { name: "weeks", description: "Settimane consecutive (1-52, predefinito 1)" },
+      { name: "from", description: "Data da cui cercare (YYYY-MM-DD, predefinito oggi)" },
+      { name: "role", description: "Solo le risorse con questo ruolo" },
+      { name: "resourceId", description: "Solo questa risorsa" },
+      { name: "scenario", description: "weighted (predefinito), confirmed o full" },
+    ],
+  },
+  "GET /api/resource-time-off": {
+    summary: "Assenze delle risorse dell'organizzazione (ferie, permessi, malattia, formazione)",
+    query: [
+      { name: "humanResourceId", description: "Solo le assenze della risorsa" },
+      { name: "from", description: "Assenze che finiscono da questa data (YYYY-MM-DD)" },
+      { name: "to", description: "Assenze che iniziano entro questa data (YYYY-MM-DD)" },
+    ],
+  },
+  "POST /api/resource-time-off": { summary: "Registra un'assenza (409 se si sovrappone a un'altra della stessa risorsa)" },
+  "PUT /api/resource-time-off/:id": { summary: "Modifica un'assenza" },
+  "DELETE /api/resource-time-off/:id": { summary: "Elimina un'assenza" },
+  "GET /api/organization-holidays": { summary: "Calendario delle festività dell'organizzazione" },
+  "POST /api/organization-holidays": { summary: "Aggiunge una festività (409 se la data c'è già)" },
+  "POST /api/organization-holidays/national": { summary: "Aggiunge le festività nazionali italiane mancanti dell'anno" },
+  "PUT /api/organization-holidays/:id": { summary: "Modifica una festività" },
+  "DELETE /api/organization-holidays/:id": { summary: "Elimina una festività" },
+  "GET /api/resource-allocations": {
+    summary: "Allocazioni previsionali di risorse o ruoli su progetti e trattative",
+    query: [
+      { name: "humanResourceId", description: "Solo le allocazioni della risorsa" },
+      { name: "projectId", description: "Solo le allocazioni del progetto" },
+      { name: "dealId", description: "Solo le allocazioni della trattativa" },
+      { name: "status", description: "tentative o confirmed" },
+    ],
+  },
+  "POST /api/resource-allocations": {
+    summary: "Prenota una risorsa o un ruolo su un progetto o una trattativa (ore totali nel periodo)",
+    description: "Risorsa oppure ruolo, progetto oppure trattativa. 409 su trattativa persa.",
+  },
+  "PUT /api/resource-allocations/:id": { summary: "Modifica un'allocazione" },
+  "DELETE /api/resource-allocations/:id": { summary: "Elimina un'allocazione" },
+
   "GET /api/context-packs/:scopeType": { summary: "Context pack dell'ambito (senza id)" },
   "GET /api/context-packs/:scopeType/:scopeId": { summary: "Context pack di un'entità" },
   "PUT /api/context-packs/:scopeType": { summary: "Aggiorna il context pack dell'ambito (senza id)" },
