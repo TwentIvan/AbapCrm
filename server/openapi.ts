@@ -47,6 +47,16 @@ const OPERATION_DOCS: Record<string, OperationDoc> = {
   "DELETE /api/projects/:id": { summary: "Elimina un progetto" },
   "GET /api/projects/:id/relationships": { summary: "Entità collegate al progetto" },
   "GET /api/projects/:id/related-data": { summary: "Conteggio dei dati collegati al progetto" },
+  "GET /api/projects/:id/financials": {
+    summary: "Economia del progetto: ricavi, costi, margine, budget consumato e stima a finire",
+    description:
+      "Ricavo ordinato (righe d'ordine) e consuntivato (ore fatturabili alla tariffa congelata o attuale + fatturato non da " +
+      "ore), costo interno (ore × costo orario) ed esterno (fatture fornitori; residuo degli ordini di acquisto nella stima), " +
+      "margine, budget consumato rispetto all'avanzamento, proiezione a finire dalle ore residue dei task e avvisi.",
+  },
+  "GET /api/projects/batch-financials": {
+    summary: "Sintesi della marginalità di tutti i progetti dell'organizzazione (margine, budget consumato, avvisi)",
+  },
 
   "GET /api/customer-invoices": {
     summary: "Fatture attive dell'organizzazione",

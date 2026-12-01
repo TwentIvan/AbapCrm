@@ -24,6 +24,8 @@ import { registerCustomerInvoiceRoutes } from "./customer-invoice-routes";
 import { customerInvoiceDbStore, salesOrderHasActiveInvoices, salesOrderItemIsInvoiced } from "./customer-invoice-store";
 import { manualOrderStatusError } from "./customer-invoices";
 import { registerTimeApprovalRoutes } from "./time-approval-routes";
+import { registerProjectFinancialsRoutes } from "./project-financials-routes";
+import { projectFinancialsDbStore } from "./project-financials-store";
 import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore } from "./time-billing-store";
 import { checkEntryDelete, checkEntryUpdate, checkManualTimesheetStatus } from "./time-billing";
 import { registerOpenApiRoute } from "./openapi";
@@ -619,6 +621,12 @@ export function registerRoutes(app: Express): Server {
 
   // Approvazione delle ore e tasso di fatturabilità (voce 413). Registrate prima di /api/time-entries/:id.
   registerTimeApprovalRoutes(app, timeApprovalDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
+
+  // Marginalità di progetto (voce 414), in sola lettura e aperta ai token. Registrate prima di /api/projects/:id.
+  registerProjectFinancialsRoutes(app, projectFinancialsDbStore, {
     isOrganizationMember: async (userId, organizationId) =>
       (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
   });
