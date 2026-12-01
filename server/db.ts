@@ -667,6 +667,66 @@ export async function runStartupMigrations(): Promise<boolean> {
         WHERE "sales_order_item_id" IS NOT NULL AND "approval_status" = 'draft';
     `);
 
+    // Assenze, festività e allocazioni previsionali (voce 415). Additiva e idempotente.
+    await safeMigrate('resource_time_off_holidays_allocations', `
+      DO $$ BEGIN
+        CREATE TYPE "time_off_type" AS ENUM ('vacation', 'leave', 'sick', 'training', 'other');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN
+        CREATE TYPE "resource_allocation_status" AS ENUM ('tentative', 'confirmed');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      CREATE TABLE IF NOT EXISTS "resource_time_off" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "human_resource_id" uuid NOT NULL REFERENCES "human_resources"("id") ON DELETE CASCADE,
+        "start_date" date NOT NULL,
+        "end_date" date NOT NULL,
+        "type" "time_off_type" NOT NULL DEFAULT 'vacation',
+        "hours_per_day" real,
+        "notes" text,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        "updated_at" timestamp NOT NULL DEFAULT now(),
+        CONSTRAINT "resource_time_off_dates_check" CHECK ("end_date" >= "start_date"),
+        CONSTRAINT "resource_time_off_hours_check" CHECK ("hours_per_day" IS NULL OR "hours_per_day" > 0)
+      );
+      CREATE INDEX IF NOT EXISTS "resource_time_off_resource_idx" ON "resource_time_off" ("organization_id", "human_resource_id");
+
+      CREATE TABLE IF NOT EXISTS "organization_holidays" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "date" date NOT NULL,
+        "name" text NOT NULL,
+        "recurring" boolean NOT NULL DEFAULT false,
+        "created_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS "organization_holidays_org_date_idx" ON "organization_holidays" ("organization_id", "date");
+
+      CREATE TABLE IF NOT EXISTS "resource_allocations" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "human_resource_id" uuid REFERENCES "human_resources"("id") ON DELETE CASCADE,
+        "role" text,
+        "project_id" uuid REFERENCES "projects"("id") ON DELETE CASCADE,
+        "deal_id" uuid REFERENCES "deals"("id") ON DELETE CASCADE,
+        "start_date" date NOT NULL,
+        "end_date" date NOT NULL,
+        "hours" numeric(8, 2) NOT NULL,
+        "status" "resource_allocation_status" NOT NULL DEFAULT 'tentative',
+        "notes" text,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        "updated_at" timestamp NOT NULL DEFAULT now(),
+        CONSTRAINT "resource_allocations_who_check" CHECK (("human_resource_id" IS NULL) <> ("role" IS NULL)),
+        CONSTRAINT "resource_allocations_target_check" CHECK (("project_id" IS NULL) <> ("deal_id" IS NULL)),
+        CONSTRAINT "resource_allocations_dates_check" CHECK ("end_date" >= "start_date"),
+        CONSTRAINT "resource_allocations_hours_check" CHECK ("hours" > 0)
+      );
+      CREATE INDEX IF NOT EXISTS "resource_allocations_org_idx" ON "resource_allocations" ("organization_id", "start_date");
+    `);
+
     client.release();
     return true;
   } catch (error) {
