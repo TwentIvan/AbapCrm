@@ -177,8 +177,19 @@ const OPERATION_DOCS: Record<string, OperationDoc> = {
   "GET /api/time-entries": { summary: "Elenco delle registrazioni di tempo" },
   "GET /api/time-entries/task/:taskId": { summary: "Registrazioni di tempo di un task" },
   "POST /api/time-entries": { summary: "Crea una registrazione di tempo" },
-  "PUT /api/time-entries/:id": { summary: "Aggiorna una registrazione di tempo" },
-  "DELETE /api/time-entries/:id": { summary: "Elimina una registrazione di tempo" },
+  "PUT /api/time-entries/:id": {
+    summary: "Aggiorna una registrazione di tempo (durata, task, data e fatturabilità bloccati se approvata o ordinata)",
+  },
+  "DELETE /api/time-entries/:id": { summary: "Elimina una registrazione di tempo (409 se approvata o già ordinata)" },
+  "GET /api/time-entries/billability": {
+    summary: "Tasso di fatturabilità, valore alla tariffa congelata e costo delle ore, in totale e per progetto",
+    description: "Ore chiuse dell'utente nell'organizzazione. Tasso = ore fatturabili / ore totali.",
+    query: [
+      { name: "from", description: "Data dell'ora da (YYYY-MM-DD)" },
+      { name: "to", description: "Data dell'ora a (YYYY-MM-DD)" },
+      { name: "projectId", description: "Solo le ore del progetto" },
+    ],
+  },
 
   "GET /api/context-packs/:scopeType": { summary: "Context pack dell'ambito (senza id)" },
   "GET /api/context-packs/:scopeType/:scopeId": { summary: "Context pack di un'entità" },

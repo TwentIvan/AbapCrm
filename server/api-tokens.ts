@@ -88,6 +88,8 @@ const HUBUP_JOB_RESULT_PATTERN = /^\/api\/hubup\/jobs\/[^/]+\/result(\/|$)/;
 const SAP_CREDENTIALS_PATTERN = /^\/api\/sap-systems\/[^/]+\/credentials(\/|$)/;
 // Fatture attive (voce 412): un token legge e prepara bozze, ma emettere o annullare spetta all'utente.
 const CUSTOMER_INVOICE_USER_ONLY_PATTERN = /^\/api\/customer-invoices\/[^/]+\/(issue|cancel)(\/|$)/;
+// Approvazione delle ore (voce 413): registrare, rifiutare o riaprire l'approvazione del cliente spetta all'utente.
+const TIME_APPROVAL_USER_ONLY_PATTERN = /^\/api\/(timesheets\/[^/]+\/(approve|reject|reopen)|time-entries\/approval)(\/|$)/;
 
 function matchesPrefix(path: string, prefix: string): boolean {
   return path === prefix || path.startsWith(prefix + "/");
@@ -100,6 +102,7 @@ export function isDeniedForToken(method: string, rawPath: string): boolean {
   if (DENIED_PREFIXES.some((p) => matchesPrefix(path, p))) return true;
   if (SAP_CREDENTIALS_PATTERN.test(path)) return true;
   if (CUSTOMER_INVOICE_USER_ONLY_PATTERN.test(path)) return true;
+  if (TIME_APPROVAL_USER_ONLY_PATTERN.test(path)) return true;
   // Esito dei job del companion: l'attore è risolto da `resolveHubupActor`, che accetta qualunque utente autenticato.
   if (HUBUP_JOB_RESULT_PATTERN.test(path)) return true;
   if (

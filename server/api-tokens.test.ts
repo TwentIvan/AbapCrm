@@ -63,6 +63,10 @@ describe("isDeniedForToken", () => {
     ["POST", "/api/customer-invoices/abc/issue"],
     ["POST", "/api/customer-invoices/abc/cancel"],
     ["POST", "/API/Customer-Invoices/abc/Issue/"],
+    ["POST", "/api/timesheets/abc/approve"],
+    ["POST", "/api/timesheets/abc/reject"],
+    ["POST", "/api/timesheets/abc/reopen"],
+    ["POST", "/api/time-entries/approval"],
   ])("vieta %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(true);
   });
@@ -82,6 +86,8 @@ describe("isDeniedForToken", () => {
     ["POST", "/api/customer-invoices"],
     ["PUT", "/api/customer-invoices/abc"],
     ["POST", "/api/customer-invoices/abc/payments"],
+    ["GET", "/api/time-entries/billability"],
+    ["PUT", "/api/time-entries/abc"],
   ])("ammette %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(false);
   });

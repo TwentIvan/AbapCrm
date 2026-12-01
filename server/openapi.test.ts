@@ -23,7 +23,7 @@ function operations(doc: ReturnType<typeof buildTokenOpenApi>) {
 
 /** Le route dichiarate nei sorgenti del server, lette dal testo (senza avviare il database). */
 function sourceRoutes(): RegisteredRoute[] {
-  const files = ["routes.ts", "auth.ts", "api-token-routes.ts", "customer-invoice-routes.ts"];
+  const files = ["routes.ts", "auth.ts", "api-token-routes.ts", "customer-invoice-routes.ts", "time-approval-routes.ts"];
   const out: RegisteredRoute[] = [];
   for (const f of files) {
     const text = readFileSync(fileURLToPath(new URL(`./${f}`, import.meta.url)), "utf8");
@@ -214,6 +214,15 @@ describe("buildTokenOpenApi", () => {
       }
       expect(keys.has("post /api/customer-invoices/{id}/issue")).toBe(false);
       expect(keys.has("post /api/customer-invoices/{id}/cancel")).toBe(false);
+    });
+
+    it("ore: tasso di fatturabilità sì; approvazione del cliente no (voce 413)", () => {
+      const keys = new Set(ops.map((o) => `${o.method} ${o.path}`));
+      expect(keys.has("get /api/time-entries/billability")).toBe(true);
+      expect(keys.has("post /api/time-entries/approval")).toBe(false);
+      for (const action of ["approve", "reject", "reopen"]) {
+        expect(keys.has(`post /api/timesheets/{id}/${action}`), action).toBe(false);
+      }
     });
 
     it("contiene le operazioni principali usate dagli agenti", () => {
