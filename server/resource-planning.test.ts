@@ -103,6 +103,8 @@ describe("calendario", () => {
     expect(countWorkingDays("2026-12-07", "2026-12-13")).toBe(5);
     expect(countWorkingDays("2026-12-07", "2026-12-13", holidays)).toBe(4);
     expect(countWorkingDays("2026-12-21", "2026-12-27", holidays)).toBe(4); // Natale 2026 è venerdì
+    const future = [{ organizationId: ORG, date: "2027-12-25", name: "Natale", recurring: true }];
+    expect(countWorkingDays("2026-12-21", "2026-12-27", future)).toBe(4); // ricorrente registrata su un anno successivo
   });
 
   it("capacità del giorno: disponibilità più recente, festività, assenze intere o parziali, collaborazione", () => {

@@ -172,7 +172,8 @@ export function generatePlanningPeriods(start: DayKey, end: DayKey, granularity:
 
 export function holidayOn(day: DayKey, holidays: readonly PlanningHoliday[]): PlanningHoliday | undefined {
   const md = day.slice(5);
-  return holidays.find((h) => h.date === day || (h.recurring && h.date.slice(5) === md && h.date.slice(0, 4) <= day.slice(0, 4)));
+  // Le ricorrenti valgono ogni anno, prima e dopo quello della data registrata.
+  return holidays.find((h) => h.date === day || (h.recurring && h.date.slice(5) === md));
 }
 
 /** Giorno lavorativo dell'organizzazione: feriale e non festivo. */
