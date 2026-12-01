@@ -547,6 +547,16 @@ export async function runStartupMigrations(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS "api_token_write_audit_org_idx" ON "api_token_write_audit" ("organization_id", "created_at");
     `);
 
+    // Ordine da timesheet (voce 411): aliquota IVA dell'organizzazione con eccezione sul partner e collegamento
+    // dell'ora alla riga d'ordine, così la stessa ora non finisce in due ordini. Additiva e idempotente.
+    await safeMigrate('timesheet_order_vat_and_time_entry_link', `
+      ALTER TABLE "organizations" ADD COLUMN IF NOT EXISTS "default_vat_rate" numeric(5, 2) NOT NULL DEFAULT 22.00;
+      ALTER TABLE "partners" ADD COLUMN IF NOT EXISTS "vat_rate" numeric(5, 2);
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "sales_order_item_id" uuid
+        REFERENCES "sales_order_items"("id") ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS "time_entries_sales_order_item_idx" ON "time_entries" ("sales_order_item_id");
+    `);
+
     client.release();
     return true;
   } catch (error) {

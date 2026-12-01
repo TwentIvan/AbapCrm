@@ -53,6 +53,11 @@ const advancedPartnerSchema = insertPartnerSchema.extend({
     (val) => !val || /^(IT)?[0-9]{11}$/.test(val.replace(/\s/g, '')),
     "Partita IVA non valida (deve essere di 11 cifre)"
   ),
+  // Aliquota IVA propria del partner (es. 0 per esenti o esteri); vuota = quella dell'organizzazione
+  vatRate: z.string().optional().refine(
+    (val) => !val || (/^\d{1,3}([.,]\d{1,2})?$/.test(val.trim()) && Number(val.replace(',', '.')) <= 100),
+    "Aliquota IVA non valida (da 0 a 100)"
+  ),
   logoUrl: z.string().optional(),
   website: z.string().optional().refine(
     (val) => !val || val.startsWith('http'),
@@ -184,6 +189,7 @@ export default function AdvancedPartnerForm({ onSuccess, existingPartner, onEdit
       parentPartnerId: existingPartner?.parentPartnerId || null,
       fiscalCode: existingPartner?.fiscalCode || "",
       vatNumber: existingPartner?.vatNumber || "",
+      vatRate: existingPartner?.vatRate ?? "",
       logoUrl: existingPartner?.logoUrl || "",
       website: existingPartner?.website || "",
       domain: existingPartner?.domain || "",
@@ -882,6 +888,7 @@ export default function AdvancedPartnerForm({ onSuccess, existingPartner, onEdit
         parentPartnerId: data.parentPartnerId || null,
         fiscalCode: data.fiscalCode?.trim() || null,
         vatNumber: data.vatNumber?.trim() || null,
+        vatRate: data.vatRate?.trim() ? data.vatRate.trim().replace(',', '.') : null,
         logoUrl: data.logoUrl?.trim() || null,
         website: data.website?.trim() || null,
         notes: data.notes?.trim() || null,
@@ -1578,6 +1585,28 @@ export default function AdvancedPartnerForm({ onSuccess, existingPartner, onEdit
                           )}
                         </div>
                       </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+
+                <FormField
+                  control={form.control}
+                  name="vatRate"
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>Aliquota IVA (%)</FormLabel>
+                      <FormControl>
+                        <Input
+                          {...field}
+                          inputMode="decimal"
+                          placeholder="Quella dell'organizzazione"
+                          data-testid="input-partner-vat-rate"
+                        />
+                      </FormControl>
+                      <p className="text-xs text-muted-foreground">
+                        Solo se diversa da quella dell'organizzazione (es. 0 per esenti o clienti esteri). Vale per gli ordini da timesheet.
+                      </p>
                       <FormMessage />
                     </FormItem>
                   )}

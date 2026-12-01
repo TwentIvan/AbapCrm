@@ -26,6 +26,7 @@ interface OrganizationFormProps {
     theme: string;
     logoUrl?: string | null;
     partnerId?: string | null;
+    defaultVatRate?: string | null;
   } | null;
   onSuccess: () => void;
   onCancel: () => void;
@@ -38,6 +39,7 @@ export default function OrganizationForm({ organization, onSuccess, onCancel }: 
     theme: organization?.theme || "blue",
     logoUrl: organization?.logoUrl || null,
     partnerId: organization?.partnerId || null,
+    defaultVatRate: organization?.defaultVatRate ?? "22.00",
   });
 
   const [logoPreview, setLogoPreview] = useState<string | null>(organization?.logoUrl || null);
@@ -109,18 +111,23 @@ export default function OrganizationForm({ organization, onSuccess, onCancel }: 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const vat = String(formData.defaultVatRate ?? "").trim().replace(",", ".");
+    if (!/^\d{1,3}(\.\d{1,2})?$/.test(vat) || Number(vat) > 100) {
+      toast({ title: "Aliquota IVA non valida", description: "Indica un valore da 0 a 100", variant: "destructive" });
+      return;
+    }
     setIsSubmitting(true);
 
     try {
       if (organization) {
-        await apiRequest("PUT", `/api/organizations/${organization.id}`, formData);
+        await apiRequest("PUT", `/api/organizations/${organization.id}`, { ...formData, defaultVatRate: vat });
         await onUpdateSuccess();
         toast({
           title: "Successo",
           description: "Organizzazione aggiornata con successo",
         });
       } else {
-        await apiRequest("POST", "/api/organizations", formData);
+        await apiRequest("POST", "/api/organizations", { ...formData, defaultVatRate: vat });
         await onCreateSuccess();
         toast({
           title: "Successo",
@@ -318,6 +325,22 @@ export default function OrganizationForm({ organization, onSuccess, onCancel }: 
           </Select>
           <p className="text-sm text-muted-foreground mt-1">
             Partner associato a questa organizzazione (per dati intestazione documenti)
+          </p>
+        </div>
+
+        {/* Aliquota IVA */}
+        <div>
+          <Label htmlFor="defaultVatRate">Aliquota IVA predefinita (%)</Label>
+          <Input
+            id="defaultVatRate"
+            inputMode="decimal"
+            value={formData.defaultVatRate ?? ""}
+            onChange={(e) => handleChange("defaultVatRate", e.target.value)}
+            placeholder="22"
+            data-testid="input-organization-default-vat-rate"
+          />
+          <p className="text-sm text-muted-foreground mt-1">
+            Applicata agli ordini da timesheet, salvo un'aliquota propria indicata sul partner
           </p>
         </div>
 
