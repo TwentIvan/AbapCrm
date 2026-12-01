@@ -35,6 +35,7 @@ export const organizations = pgTable("organizations", {
   logoUrl: text("logo_url"), // Organization logo URL
   partnerId: uuid("partner_id"), // Optional partner reference
   settings: jsonb("settings").$type<Record<string, any>>(), // Organization settings (e.g. aiDefaultModelKey)
+  defaultVatRate: decimal("default_vat_rate", { precision: 5, scale: 2 }).default("22.00").notNull(), // Aliquota IVA (%) degli ordini, salvo eccezione sul partner
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -283,6 +284,7 @@ export const partners = pgTable("partners", {
   defaultCalendarId: uuid("default_calendar_id"), // Calendario predefinito per appuntamenti da questo partner (riferimento forward a calendars)
   fiscalCode: text("fiscal_code"), // Codice fiscale
   vatNumber: text("vat_number"), // Partita IVA
+  vatRate: decimal("vat_rate", { precision: 5, scale: 2 }), // Aliquota IVA (%) per questo partner; null = quella dell'organizzazione
   logoUrl: text("logo_url"), // URL del logo
   website: text("website"),
   domain: text("domain"), // Dominio estratto dal sito web, poi modificabile
@@ -489,9 +491,16 @@ export const timeEntries = pgTable("time_entries", {
   duration: integer("duration"), // in minutes
   description: text("description"),
   isRunning: boolean("is_running").default(false).notNull(),
+  // Riga d'ordine in cui l'ora è stata ordinata (POST /api/sales-orders/from-timesheet): un'ora già collegata
+  // non può finire in un altro ordine. Torna libera se la riga viene eliminata (FK ON DELETE SET NULL creata in
+  // server/db.ts: qui senza .references() perché sales_order_items è dichiarata più sotto e il riferimento in avanti
+  // renderebbe ciclici i tipi delle tabelle).
+  salesOrderItemId: uuid("sales_order_item_id"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (t) => ({
+  salesOrderItemIdx: index("time_entries_sales_order_item_idx").on(t.salesOrderItemId),
+}));
 
 export const messageStatusEnum = pgEnum("message_status", ["unread", "read", "processed", "archived"]);
 export const messageTypeEnum = pgEnum("message_type", ["email", "chat", "sms", "other"]);
@@ -1979,6 +1988,7 @@ export const insertTimeEntrySchema = createInsertSchema(timeEntries).omit({
   createdAt: true,
   updatedAt: true,
   duration: true,
+  salesOrderItemId: true, // Lo imposta solo la conversione in ordine
 });
 
 export const insertProposalSchema = createInsertSchema(proposals).omit({
