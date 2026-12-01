@@ -86,6 +86,7 @@ import MemoryStore from "memorystore";
 import { pool } from "./db";
 import { sql } from "drizzle-orm";
 import { resolveVpnMethod } from "./lib/vpnCatalog";
+import { matchRateAgreement, TimeEntriesAlreadyOrderedError, type TimesheetOrderPlan } from "./timesheet-order";
 import scrypt from "scrypt-js";
 import { AuditService } from "./audit-service";
 import { ThreadingService } from "./threading-service";
@@ -324,6 +325,7 @@ export interface IStorage {
   deleteRateAgreement(id: string, userId: string): Promise<boolean>;
   getActiveRateAgreements(userId: string): Promise<RateAgreement[]>;
   resolveRateForContext(userId: string, context: { partnerId?: string; projectId?: string; taskId?: string; taskType?: string; humanResourceId?: string }): Promise<RateAgreement | undefined>;
+  createSalesOrderFromTimesheet(plan: TimesheetOrderPlan, owner: { userId: string; organizationId: string }): Promise<{ order: SalesOrder; items: SalesOrderItem[] }>;
 
   // Human Resources
   getHumanResources(userId: string): Promise<HumanResource[]>;
@@ -3311,43 +3313,85 @@ export class DatabaseStorage implements IStorage {
     userId: string, 
     context: { partnerId?: string; projectId?: string; taskId?: string; taskType?: string; humanResourceId?: string }
   ): Promise<RateAgreement | undefined> {
-    const activeAgreements = await this.getActiveRateAgreements(userId);
-    
-    // Ordina per priorità e numero di campi matchanti (più specifico = priorità maggiore)
-    let bestMatch: RateAgreement | undefined;
-    let bestMatchScore = 0;
+    // Stessa regola dell'ordine da timesheet (server/timesheet-order.ts): accordi attivi oggi, per priorità.
+    return matchRateAgreement(await this.getActiveRateAgreements(userId), context);
+  }
 
-    for (const agreement of activeAgreements) {
-      try {
-        const groupingValues = JSON.parse(agreement.groupingValues);
-        let matchScore = 0;
-        let allFieldsMatch = true;
+  async createSalesOrderFromTimesheet(
+    plan: TimesheetOrderPlan,
+    owner: { userId: string; organizationId: string },
+  ): Promise<{ order: SalesOrder; items: SalesOrderItem[] }> {
+    return await db.transaction(async (tx) => {
+      const year = new Date().getFullYear();
+      const counted = await tx
+        .select({ count: sql<number>`count(*)` })
+        .from(salesOrders)
+        .where(and(eq(salesOrders.userId, owner.userId), sql`EXTRACT(YEAR FROM issue_date) = ${year}`));
+      const orderNumber = `OV-${year}-${String(Number(counted[0]?.count || 0) + 1).padStart(3, '0')}`;
 
-        // Verifica se tutti i campi dell'accordo corrispondono al contesto
-        for (const field of agreement.groupingFields) {
-          const expectedValue = groupingValues[field];
-          const contextValue = context[field as keyof typeof context];
+      // salesOrders ha tipo implicito any nello schema (riferimenti ciclici preesistenti): riga tipizzata qui.
+      const insertedOrders: unknown = await tx
+        .insert(salesOrders)
+        .values({
+          userId: owner.userId,
+          organizationId: owner.organizationId,
+          partnerId: plan.partnerId,
+          orderNumber,
+          description: plan.description,
+          subtotal: plan.subtotal,
+          taxes: plan.taxes,
+          total: plan.total,
+          currency: plan.currency,
+          issueDate: new Date(),
+          dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+          status: "draft",
+          isBillable: true,
+        })
+        .returning();
+      const order = (insertedOrders as SalesOrder[])[0];
 
-          if (expectedValue && contextValue === expectedValue) {
-            matchScore++;
-          } else if (expectedValue) {
-            // Campo richiesto ma non match
-            allFieldsMatch = false;
-            break;
-          }
+      const items: SalesOrderItem[] = [];
+      for (const line of plan.lines) {
+        const [item] = await tx
+          .insert(salesOrderItems)
+          .values({
+            salesOrderId: order.id,
+            lineNumber: line.lineNumber,
+            itemType: "service",
+            description: line.description,
+            quantity: line.quantity,
+            unitOfMeasure: "ore",
+            unitPrice: line.unitPrice,
+            discountPercent: "0",
+            lineTotal: line.lineTotal,
+            projectId: line.projectId,
+            taskId: line.taskId,
+            humanResourceId: line.humanResourceId,
+            workDate: line.workDate,
+            timeEntryIds: line.timeEntryIds,
+            notes: line.notes,
+          })
+          .returning();
+        items.push(item);
+
+        // Collega le ore alla riga solo se ancora libere: con due conversioni concorrenti una sola vince.
+        const linked = await tx
+          .update(timeEntries)
+          .set({ salesOrderItemId: item.id, updatedAt: new Date() })
+          .where(and(
+            inArray(timeEntries.id, line.timeEntryIds),
+            eq(timeEntries.userId, owner.userId),
+            eq(timeEntries.organizationId, owner.organizationId),
+            isNull(timeEntries.salesOrderItemId),
+          ))
+          .returning({ id: timeEntries.id });
+        if (linked.length !== line.timeEntryIds.length) {
+          const ok = new Set(linked.map((r) => r.id));
+          throw new TimeEntriesAlreadyOrderedError(line.timeEntryIds.filter((id) => !ok.has(id)));
         }
-
-        // Se tutti i campi matchano e il punteggio è migliore, aggiorna il best match
-        if (allFieldsMatch && matchScore > bestMatchScore) {
-          bestMatch = agreement;
-          bestMatchScore = matchScore;
-        }
-      } catch (error) {
-        console.error('Error parsing groupingValues for agreement:', agreement.id, error);
       }
-    }
-
-    return bestMatch;
+      return { order, items };
+    });
   }
 
   // Human Resources

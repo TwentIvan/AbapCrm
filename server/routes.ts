@@ -25,6 +25,7 @@ import { storage } from "./storage";
 import { proposalDiscussionContext } from "./proposal-discussion-context";
 import { db } from "./db";
 import { sql, inArray, eq, and, or, desc, asc, isNull, aliasedTable, gte, lte } from "drizzle-orm";
+import { planTimesheetOrder, TimeEntriesAlreadyOrderedError } from "./timesheet-order";
 import { generateVPNAutomationScript, discoverVPNConnections, discoverAvailableVPNSoftware, testVPNConnection } from "./vpn-automation";
 import { z } from "zod";
 import { createInsertSchema } from "drizzle-zod";
@@ -46,7 +47,7 @@ import {
   insertCustomEntitySchema, insertCustomFieldSchema, insertEntityCustomValueSchema,
   insertTestExecutionSchema,
   type EmailConfig,
-  projects, tasks, partners, contacts, projectContacts, notifications, workflows, messages, deals, calendarEvents, salesOrders, rateAgreements, quotes, quoteItems,
+  projects, tasks, partners, contacts, projectContacts, notifications, workflows, messages, deals, calendarEvents, salesOrders, salesOrderItems, rateAgreements, quotes, quoteItems,
   humanResources, sapSystems, systemCredentials, timesheets, comments, proposals, projectShares,
   projectAssignments, projectMilestones, purchaseOrders, vendorInvoices, users, organizations,
   customEntities, customFields, sapTransportRequests, timeEntries, aiAbapPatterns, aiTaskExecutions, taskAgentRuns,
@@ -4233,7 +4234,9 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
   app.put("/api/time-entries/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      const entry = await storage.updateTimeEntry(req.params.id, req.body, req.user!.id);
+      // Il collegamento alla riga d'ordine lo imposta solo la conversione in ordine.
+      const { salesOrderItemId: _salesOrderItemId, ...update } = req.body ?? {};
+      const entry = await storage.updateTimeEntry(req.params.id, update, req.user!.id);
       if (!entry) return res.sendStatus(404);
       res.json(entry);
     } catch (error) {
@@ -7555,75 +7558,67 @@ PROCESSO: <testo con punti numerati>`,
     }
   });
 
-  // Convert timesheet entries to sales order
+  // Ordine di vendita dalle ore (voce 411): tariffa dall'accordo tariffario valido per ogni ora, righe per progetto,
+  // tipo di lavoro e accordo, IVA del partner o dell'organizzazione, nessuna ora in due ordini.
+  // 400 input non valido, 404 partner o ore fuori perimetro, 409 ore già ordinate, 422 tariffa non risolvibile.
+  // Un eventuale hourlyRate nel corpo è ignorato: il prezzo viene solo dagli accordi.
   app.post("/api/sales-orders/from-timesheet", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const organizationId = getOptionalOrganizationId(req);
+    if (!organizationId) return sendOrganizationRequired(res);
+    const userId = req.user!.id;
     try {
-      const { timeEntryIds, partnerId, description, hourlyRate } = req.body;
-      
-      if (!timeEntryIds || !Array.isArray(timeEntryIds) || timeEntryIds.length === 0) {
-        return res.status(400).json({ error: "No time entries provided" });
-      }
-      
-      if (!partnerId) {
-        return res.status(400).json({ error: "Partner ID is required" });
-      }
-
-      // Get time entries and calculate totals
-      const timeEntries = await Promise.all(
-        timeEntryIds.map((id: string) => storage.getTimeEntry(id, req.user!.id))
-      );
-      
-      const validEntries = timeEntries.filter(entry => entry !== undefined);
-      if (validEntries.length === 0) {
-        return res.status(400).json({ error: "No valid time entries found" });
-      }
-
-      // Calculate total hours and amount
-      const totalMinutes = validEntries.reduce((sum, entry) => sum + (entry.duration || 0), 0);
-      const totalHours = Number((totalMinutes / 60).toFixed(2));
-      const rate = parseFloat(hourlyRate) || 50; // Default rate
-      const subtotal = Number((totalHours * rate).toFixed(2));
-      const taxes = Number((subtotal * 0.22).toFixed(2)); // 22% VAT
-      const total = Number((subtotal + taxes).toFixed(2));
-
-      const organizationId = getOrganizationId(req);
-      
-      // Create sales order
-      const salesOrder = await storage.createSalesOrder({
-        userId: req.user!.id,
-        organizationId,
-        partnerId,
-        description: description || "Time tracking services",
-        subtotal: subtotal.toString(),
-        taxes: taxes.toString(),
-        total: total.toString(),
-        currency: "EUR",
-        issueDate: new Date(),
-        dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days from now
-        status: "draft",
-        isBillable: true,
+      const result = await planTimesheetOrder(req.body ?? {}, {
+        getPartner: async (partnerId) => {
+          const partner = await storage.getPartner(partnerId, userId, organizationId);
+          return partner ? { id: partner.id, vatRate: partner.vatRate ?? null } : undefined;
+        },
+        getOrganizationVatRate: async () => (await storage.getOrganization(organizationId))?.defaultVatRate,
+        getTimeEntries: (ids) => db.select().from(timeEntries).where(and(
+          inArray(timeEntries.id, ids),
+          eq(timeEntries.userId, userId),
+          eq(timeEntries.organizationId, organizationId),
+        )),
+        getTasks: (ids) => db.select({ id: tasks.id, title: tasks.title, projectId: tasks.projectId, taskType: tasks.taskType })
+          .from(tasks).where(inArray(tasks.id, ids)),
+        getProjects: (ids) => db.select({ id: projects.id, name: projects.name })
+          .from(projects).where(inArray(projects.id, ids)),
+        getHumanResourceId: async (entryUserId) => {
+          const [resource] = await db.select({ id: humanResources.id }).from(humanResources).where(and(
+            eq(humanResources.linkedUserId, entryUserId),
+            eq(humanResources.organizationId, organizationId),
+          )).limit(1);
+          return resource?.id;
+        },
+        getRateAgreements: () => storage.getRateAgreements(userId),
+        findOrderedInItems: async (ids) => {
+          const rows = await db
+            .select({ salesOrderItemId: salesOrderItems.id, salesOrderId: salesOrderItems.salesOrderId, timeEntryIds: salesOrderItems.timeEntryIds })
+            .from(salesOrderItems)
+            .innerJoin(salesOrders, eq(salesOrders.id, salesOrderItems.salesOrderId))
+            .where(and(
+              eq(salesOrders.userId, userId),
+              sql`${salesOrderItems.timeEntryIds} && ARRAY[${sql.join(ids.map((id) => sql`${id}`), sql`, `)}]::text[]`,
+            ));
+          const wanted = new Set(ids);
+          return rows.flatMap((row) => (row.timeEntryIds ?? [])
+            .filter((id) => wanted.has(id))
+            .map((timeEntryId) => ({ timeEntryId, salesOrderItemId: row.salesOrderItemId, salesOrderId: row.salesOrderId })));
+        },
       });
+      if (!result.ok) return res.status(result.status).json(result.body);
 
-      // Create sales order item
-      await storage.createSalesOrderItem({
-        salesOrderId: salesOrder.id,
-        lineNumber: 1,
-        itemType: "service",
-        description: `Time tracking - ${totalHours}h @ €${rate}/h`,
-        quantity: totalHours.toString(),
-        unitOfMeasure: "ore",
-        unitPrice: rate.toString(),
-        discountPercent: "0",
-        lineTotal: subtotal.toString(),
-        workDate: new Date(validEntries[0].startTime),
-        timeEntryIds: timeEntryIds
-      });
-
-      res.status(201).json(salesOrder);
+      const { order, items } = await storage.createSalesOrderFromTimesheet(result.plan, { userId, organizationId });
+      res.status(201).json({ ...order, items, vatRate: result.plan.vatRate });
     } catch (error) {
+      if (error instanceof TimeEntriesAlreadyOrderedError) {
+        return res.status(409).json({
+          error: "Alcune ore sono già in un ordine",
+          alreadyOrdered: error.timeEntryIds.map((timeEntryId) => ({ timeEntryId, salesOrderItemId: null, salesOrderId: null })),
+        });
+      }
       console.error("Sales order conversion error:", error);
-      res.status(500).json({ error: "Failed to convert timesheet to sales order" });
+      res.status(500).json({ error: "Impossibile creare l'ordine dalle ore" });
     }
   });
 
