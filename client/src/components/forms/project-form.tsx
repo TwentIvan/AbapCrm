@@ -28,6 +28,7 @@ const formSchema = z.object({
   budget: z.string().optional(),
   estimatedEffort: z.string().optional(),
   progress: z.number().min(0).max(100),
+  billing: z.enum(["billable", "internal"]),
 });
 
 type FormData = z.infer<typeof formSchema>;
@@ -81,13 +82,17 @@ export default function ProjectForm({ project, onSuccess, isReadOnly = false }: 
       budget: project?.budget || "",
       progress: project?.progress || 0,
       estimatedEffort: project?.estimatedEffort?.toString() || "",
+      billing: project?.isBillable === false ? "internal" : "billable",
     },
   });
 
   const saveProjectMutation = useMutation({
     mutationFn: async (data: FormData) => {
+      const { billing, ...rest } = data;
       const projectData = {
-        ...data,
+        ...rest,
+        // Voce 413: le ore dei progetti interni nascono non fatturabili.
+        isBillable: billing === "billable",
         userId: user!.id,
         clientId: data.clientId && data.clientId !== "no-client" ? data.clientId : null,
         parentProjectId: data.parentProjectId && data.parentProjectId !== "no-parent" ? data.parentProjectId : null,
@@ -396,6 +401,31 @@ export default function ProjectForm({ project, onSuccess, isReadOnly = false }: 
             )}
           />
         </div>
+
+        <FormField
+          control={form.control}
+          name="billing"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>Ore del progetto</FormLabel>
+              <Select onValueChange={field.onChange} value={field.value} disabled={isReadOnly}>
+                <FormControl>
+                  <SelectTrigger data-testid="select-project-billing">
+                    <SelectValue />
+                  </SelectTrigger>
+                </FormControl>
+                <SelectContent>
+                  <SelectItem value="billable">Fatturabili al cliente</SelectItem>
+                  <SelectItem value="internal">Interne (non fatturabili)</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                Vale per le nuove ore dei task che non indicano altro; restano escluse dagli ordini.
+              </p>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
 
         {project && (
           <div className="pt-4">

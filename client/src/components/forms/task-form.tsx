@@ -55,7 +55,12 @@ const formSchema = insertTaskSchema.omit({
   budgetCapEur: z.string().optional(),
   mcpConfigIds: z.array(z.string()).optional(),
   connectionWorkflowId: z.string().optional(),
+  // Voce 413: «inherit» = come il progetto; non fatturabile per task interni o in garanzia.
+  billing: z.enum(["inherit", "billable", "non_billable"]).optional(),
 });
+
+const billingOf = (isBillable: boolean | null | undefined) =>
+  isBillable === true ? "billable" : isBillable === false ? "non_billable" : "inherit";
 
 type FormData = z.infer<typeof formSchema>;
 
@@ -158,6 +163,7 @@ export default function TaskForm({ task, onSuccess }: TaskFormProps) {
       budgetCapEur: (task as any)?.budgetCapEur?.toString() || "",
       mcpConfigIds: (task as any)?.mcpConfigIds ?? [],
       connectionWorkflowId: (task as any)?.connectionWorkflowId || "none",
+      billing: billingOf(task?.isBillable),
     },
   });
 
@@ -181,6 +187,7 @@ export default function TaskForm({ task, onSuccess }: TaskFormProps) {
         budgetCapEur: (task as any)?.budgetCapEur?.toString() || "",
         mcpConfigIds: (task as any)?.mcpConfigIds ?? [],
         connectionWorkflowId: (task as any)?.connectionWorkflowId || "none",
+        billing: billingOf(task.isBillable),
       });
       setEstimate(null);
     }
@@ -237,9 +244,11 @@ export default function TaskForm({ task, onSuccess }: TaskFormProps) {
 
   const saveTaskMutation = useMutation({
     mutationFn: async (data: FormData) => {
+      const { billing, ...rest } = data;
       const taskData = {
-        ...data,
+        ...rest,
         userId: user!.id,
+        isBillable: billing === "billable" ? true : billing === "non_billable" ? false : null,
         projectId: data.projectId && !["none", "loading", "error", "no-projects"].includes(data.projectId) ? data.projectId : null,
         milestoneId: data.milestoneId && data.milestoneId !== "none" ? data.milestoneId : null,
         parentTaskId: data.parentTaskId && data.parentTaskId !== "no-parent" ? data.parentTaskId : null,
@@ -435,6 +444,29 @@ export default function TaskForm({ task, onSuccess }: TaskFormProps) {
             )}
           />
         </div>
+
+        <FormField
+          control={form.control}
+          name="billing"
+          render={({ field }) => (
+            <FormItem>
+              <FormLabel>Ore fatturabili</FormLabel>
+              <Select onValueChange={field.onChange} value={field.value || "inherit"}>
+                <FormControl>
+                  <SelectTrigger data-testid="select-task-billing">
+                    <SelectValue />
+                  </SelectTrigger>
+                </FormControl>
+                <SelectContent>
+                  <SelectItem value="inherit">Come il progetto</SelectItem>
+                  <SelectItem value="billable">Sì, fatturabili</SelectItem>
+                  <SelectItem value="non_billable">No (interne o in garanzia)</SelectItem>
+                </SelectContent>
+              </Select>
+              <FormMessage />
+            </FormItem>
+          )}
+        />
 
         <FormField
           control={form.control}

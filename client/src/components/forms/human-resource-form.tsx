@@ -50,6 +50,7 @@ const formSchema = z.object({
   costCenter: z.string().optional(),
   linkedUserId: z.string().optional(),
   baseHourlyRate: z.string().optional(),
+  hourlyCost: z.string().optional(),
   isActive: z.boolean().default(true),
   startDate: z.string().optional(),
   endDate: z.string().optional(),
@@ -85,6 +86,7 @@ export function HumanResourceForm({ humanResource, onSuccess }: HumanResourceFor
       costCenter: humanResource?.costCenter || "",
       linkedUserId: humanResource?.linkedUserId || undefined,
       baseHourlyRate: humanResource?.baseHourlyRate ? humanResource.baseHourlyRate.toString() : "",
+      hourlyCost: humanResource?.hourlyCost ? humanResource.hourlyCost.toString() : "",
       isActive: humanResource?.isActive ?? true,
       startDate: humanResource?.startDate ? new Date(humanResource.startDate).toISOString().split('T')[0] : "",
       endDate: humanResource?.endDate ? new Date(humanResource.endDate).toISOString().split('T')[0] : "",
@@ -115,6 +117,7 @@ export function HumanResourceForm({ humanResource, onSuccess }: HumanResourceFor
         costCenter: data.costCenter || null,
         linkedUserId: data.linkedUserId && data.linkedUserId !== "none" ? data.linkedUserId : null,
         baseHourlyRate: data.baseHourlyRate || null,
+        hourlyCost: data.hourlyCost || null,
         isActive: data.isActive,
         startDate: data.startDate || null,
         endDate: data.endDate || null,
@@ -332,6 +335,28 @@ export function HumanResourceForm({ humanResource, onSuccess }: HumanResourceFor
                         data-testid="input-base-hourly-rate"
                       />
                     </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="hourlyCost"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Costo Orario Interno (€)</FormLabel>
+                    <FormControl>
+                      <Input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="40.00"
+                        {...field}
+                        data-testid="input-hourly-cost"
+                      />
+                    </FormControl>
+                    <p className="text-xs text-muted-foreground">Congelato sulle ore alla loro chiusura</p>
                     <FormMessage />
                   </FormItem>
                 )}
