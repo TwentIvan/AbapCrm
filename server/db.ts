@@ -557,6 +557,80 @@ export async function runStartupMigrations(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS "time_entries_sales_order_item_idx" ON "time_entries" ("sales_order_item_id");
     `);
 
+    // Fatture attive e incassi (voce 412): registro delle fatture emesse dal gestionale fiscale, righe collegate a
+    // righe d'ordine o milestone, incassi parziali. Additiva e idempotente.
+    await safeMigrate('customer_invoices_and_payments', `
+      DO $$ BEGIN
+        CREATE TYPE "customer_invoice_status" AS ENUM ('draft', 'issued', 'paid', 'overdue', 'cancelled');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      CREATE TABLE IF NOT EXISTS "customer_invoices" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "partner_id" uuid NOT NULL REFERENCES "partners"("id"),
+        "sales_order_id" uuid REFERENCES "sales_orders"("id") ON DELETE SET NULL,
+        "project_id" uuid REFERENCES "projects"("id") ON DELETE SET NULL,
+        "invoice_number" text,
+        "fiscal_year" integer,
+        "sequence" integer,
+        "external_reference" text,
+        "status" "customer_invoice_status" NOT NULL DEFAULT 'draft',
+        "issue_date" date NOT NULL,
+        "due_date" date NOT NULL,
+        "subtotal" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "tax_amount" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "total_amount" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "paid_amount" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "currency" text NOT NULL DEFAULT 'EUR',
+        "description" text,
+        "notes" text,
+        "issued_at" timestamp,
+        "issued_by" uuid REFERENCES "users"("id"),
+        "paid_at" date,
+        "cancelled_at" timestamp,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        "updated_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS "customer_invoices_org_year_number_idx"
+        ON "customer_invoices" ("organization_id", "fiscal_year", "invoice_number");
+      CREATE INDEX IF NOT EXISTS "customer_invoices_org_status_idx" ON "customer_invoices" ("organization_id", "status");
+      CREATE INDEX IF NOT EXISTS "customer_invoices_sales_order_idx" ON "customer_invoices" ("sales_order_id");
+
+      CREATE TABLE IF NOT EXISTS "customer_invoice_items" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "customer_invoice_id" uuid NOT NULL REFERENCES "customer_invoices"("id") ON DELETE CASCADE,
+        "line_number" integer NOT NULL,
+        "description" text NOT NULL,
+        "quantity" numeric(10, 2) NOT NULL,
+        "unit_price" numeric(12, 2) NOT NULL,
+        "vat_rate" numeric(5, 2) NOT NULL,
+        "line_total" numeric(12, 2) NOT NULL,
+        "tax_amount" numeric(12, 2) NOT NULL,
+        "sales_order_item_id" uuid REFERENCES "sales_order_items"("id") ON DELETE SET NULL,
+        "milestone_id" uuid REFERENCES "project_milestones"("id") ON DELETE SET NULL,
+        "project_id" uuid REFERENCES "projects"("id") ON DELETE SET NULL,
+        "created_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS "customer_invoice_items_invoice_idx" ON "customer_invoice_items" ("customer_invoice_id");
+      CREATE INDEX IF NOT EXISTS "customer_invoice_items_order_item_idx" ON "customer_invoice_items" ("sales_order_item_id");
+      CREATE INDEX IF NOT EXISTS "customer_invoice_items_milestone_idx" ON "customer_invoice_items" ("milestone_id");
+
+      CREATE TABLE IF NOT EXISTS "customer_payments" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "customer_invoice_id" uuid NOT NULL REFERENCES "customer_invoices"("id") ON DELETE CASCADE,
+        "amount" numeric(12, 2) NOT NULL,
+        "payment_date" date NOT NULL,
+        "method" text,
+        "reference" text,
+        "notes" text,
+        "created_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS "customer_payments_invoice_idx" ON "customer_payments" ("customer_invoice_id");
+    `);
+
     client.release();
     return true;
   } catch (error) {
