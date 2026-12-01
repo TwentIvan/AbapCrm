@@ -20,6 +20,9 @@ import { obligationAutomation, parseDueQuery, dueObligations, advanceAfterRun, t
 import { createServer, type Server } from "http";
 import { setupAuth } from "./auth";
 import { registerApiTokenRoutes } from "./api-token-routes";
+import { registerCustomerInvoiceRoutes } from "./customer-invoice-routes";
+import { customerInvoiceDbStore, salesOrderHasActiveInvoices, salesOrderItemIsInvoiced } from "./customer-invoice-store";
+import { manualOrderStatusError } from "./customer-invoices";
 import { registerOpenApiRoute } from "./openapi";
 import { storage } from "./storage";
 import { proposalDiscussionContext } from "./proposal-discussion-context";
@@ -604,6 +607,12 @@ export function registerRoutes(app: Express): Server {
 
   // Token API personali (gestione dall'account, solo con la sessione)
   registerApiTokenRoutes(app, storage);
+
+  // Fatture attive e incassi (voce 412): lettura e bozze anche da token, emissione solo dall'utente con conferma.
+  registerCustomerInvoiceRoutes(app, customerInvoiceDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
 
   // Contratto OpenAPI delle route aperte ai token (calcolato alla prima richiesta, a route tutte registrate)
   registerOpenApiRoute(app);
@@ -7485,6 +7494,15 @@ PROCESSO: <testo con punti numerati>`,
   app.put("/api/sales-orders/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
+      // Fatturato e pagato derivano dalle fatture attive (voce 412): non si impostano a mano.
+      const current = await storage.getSalesOrder(req.params.id, req.user!.id);
+      if (!current) return res.sendStatus(404);
+      const statusError = manualOrderStatusError(
+        current.status,
+        req.body?.status,
+        await salesOrderHasActiveInvoices(current.organizationId, current.id),
+      );
+      if (statusError) return res.status(409).json({ error: statusError });
       const order = await storage.updateSalesOrder(req.params.id, req.body, req.user!.id);
       if (!order) return res.sendStatus(404);
       res.json(order);
@@ -7495,6 +7513,11 @@ PROCESSO: <testo con punti numerati>`,
 
   app.delete("/api/sales-orders/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const current = await storage.getSalesOrder(req.params.id, req.user!.id);
+    if (!current) return res.sendStatus(404);
+    if (await salesOrderHasActiveInvoices(current.organizationId, current.id)) {
+      return res.status(409).json({ error: "L'ordine ha fatture emesse: annullale prima di eliminarlo" });
+    }
     const deleted = await storage.deleteSalesOrder(req.params.id, req.user!.id);
     if (!deleted) return res.sendStatus(404);
     res.sendStatus(204);
@@ -7549,6 +7572,9 @@ PROCESSO: <testo con punti numerati>`,
       // Verify sales order ownership first
       const order = await storage.getSalesOrder(req.params.salesOrderId, req.user!.id);
       if (!order) return res.sendStatus(404);
+      if (await salesOrderItemIsInvoiced(req.params.itemId)) {
+        return res.status(409).json({ error: "La riga è in una fattura: elimina o annulla prima la fattura" });
+      }
 
       const deleted = await storage.deleteSalesOrderItem(req.params.itemId, req.user!.id);
       if (!deleted) return res.sendStatus(404);
@@ -7665,6 +7691,9 @@ PROCESSO: <testo con punti numerati>`,
 
   app.delete("/api/sales-order-items/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    if (await salesOrderItemIsInvoiced(req.params.id)) {
+      return res.status(409).json({ error: "La riga è in una fattura: elimina o annulla prima la fattura" });
+    }
     const deleted = await storage.deleteSalesOrderItem(req.params.id, req.user!.id);
     if (!deleted) return res.sendStatus(404);
     res.sendStatus(204);

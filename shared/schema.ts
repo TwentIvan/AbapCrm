@@ -2635,6 +2635,94 @@ export const vendorInvoices = pgTable("vendor_invoices", {
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 
+// ========== Fatture attive e incassi (voce 412) ==========
+// The Hub Up registra numero e importi delle fatture emesse dal gestionale fiscale (niente formato SdI).
+// Stato salvato: draft → issued → paid, oppure cancelled. «overdue» non si salva: lo calcola la lettura
+// (emessa, non saldata, scadenza passata).
+export const customerInvoiceStatusEnum = pgEnum("customer_invoice_status", ["draft", "issued", "paid", "overdue", "cancelled"]);
+
+export const customerInvoices = pgTable("customer_invoices", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  userId: uuid("user_id").references(() => users.id).notNull(), // chi l'ha creata
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  partnerId: uuid("partner_id").references(() => partners.id).notNull(), // cliente
+  salesOrderId: uuid("sales_order_id").references(() => salesOrders.id, { onDelete: "set null" }),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+
+  // Numero: progressivo per organizzazione e anno, assegnato all'emissione (o quello del gestionale fiscale)
+  invoiceNumber: text("invoice_number"),
+  fiscalYear: integer("fiscal_year"),
+  sequence: integer("sequence"), // valorizzato solo per i numeri assegnati da The Hub Up
+  externalReference: text("external_reference"), // riferimento nel gestionale fiscale
+
+  status: customerInvoiceStatusEnum("status").default("draft").notNull(),
+  issueDate: date("issue_date", { mode: "string" }).notNull(), // YYYY-MM-DD
+  dueDate: date("due_date", { mode: "string" }).notNull(), // YYYY-MM-DD
+
+  subtotal: decimal("subtotal", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  taxAmount: decimal("tax_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  totalAmount: decimal("total_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  paidAmount: decimal("paid_amount", { precision: 12, scale: 2 }).default("0.00").notNull(), // somma degli incassi
+  currency: text("currency").default("EUR").notNull(),
+
+  description: text("description"),
+  notes: text("notes"),
+
+  issuedAt: timestamp("issued_at"),
+  issuedBy: uuid("issued_by").references(() => users.id),
+  paidAt: date("paid_at", { mode: "string" }), // data dell'incasso che l'ha saldata
+  cancelledAt: timestamp("cancelled_at"),
+
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => ({
+  numberIdx: uniqueIndex("customer_invoices_org_year_number_idx").on(table.organizationId, table.fiscalYear, table.invoiceNumber),
+  orgStatusIdx: index("customer_invoices_org_status_idx").on(table.organizationId, table.status),
+  salesOrderIdx: index("customer_invoices_sales_order_idx").on(table.salesOrderId),
+}));
+
+export const customerInvoiceItems = pgTable("customer_invoice_items", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  customerInvoiceId: uuid("customer_invoice_id").references(() => customerInvoices.id, { onDelete: "cascade" }).notNull(),
+  lineNumber: integer("line_number").notNull(),
+  description: text("description").notNull(),
+  quantity: decimal("quantity", { precision: 10, scale: 2 }).notNull(),
+  unitPrice: decimal("unit_price", { precision: 12, scale: 2 }).notNull(),
+  vatRate: decimal("vat_rate", { precision: 5, scale: 2 }).notNull(),
+  lineTotal: decimal("line_total", { precision: 12, scale: 2 }).notNull(), // imponibile della riga
+  taxAmount: decimal("tax_amount", { precision: 12, scale: 2 }).notNull(),
+  // Cosa fattura la riga: una riga d'ordine, una milestone (progetti a corpo) o niente (riga libera)
+  salesOrderItemId: uuid("sales_order_item_id").references(() => salesOrderItems.id, { onDelete: "set null" }),
+  milestoneId: uuid("milestone_id").references(() => projectMilestones.id, { onDelete: "set null" }),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  invoiceIdx: index("customer_invoice_items_invoice_idx").on(table.customerInvoiceId),
+  orderItemIdx: index("customer_invoice_items_order_item_idx").on(table.salesOrderItemId),
+  milestoneIdx: index("customer_invoice_items_milestone_idx").on(table.milestoneId),
+}));
+
+// Incassi (anche parziali) delle fatture attive
+export const customerPayments = pgTable("customer_payments", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  customerInvoiceId: uuid("customer_invoice_id").references(() => customerInvoices.id, { onDelete: "cascade" }).notNull(),
+  amount: decimal("amount", { precision: 12, scale: 2 }).notNull(),
+  paymentDate: date("payment_date", { mode: "string" }).notNull(), // YYYY-MM-DD
+  method: text("method"), // bonifico, RiBa, ...
+  reference: text("reference"), // CRO / riferimento bancario
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  invoiceIdx: index("customer_payments_invoice_idx").on(table.customerInvoiceId),
+}));
+
+export type CustomerInvoice = typeof customerInvoices.$inferSelect;
+export type CustomerInvoiceItem = typeof customerInvoiceItems.$inferSelect;
+export type CustomerPayment = typeof customerPayments.$inferSelect;
+export type CustomerInvoiceStatus = (typeof customerInvoiceStatusEnum.enumValues)[number];
+
 // Audit Log System - Universal change tracking for all entities
 export const auditActionEnum = pgEnum("audit_action", ["CREATE", "UPDATE", "DELETE"]);
 

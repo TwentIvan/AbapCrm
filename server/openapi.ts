@@ -48,6 +48,42 @@ const OPERATION_DOCS: Record<string, OperationDoc> = {
   "GET /api/projects/:id/relationships": { summary: "Entità collegate al progetto" },
   "GET /api/projects/:id/related-data": { summary: "Conteggio dei dati collegati al progetto" },
 
+  "GET /api/customer-invoices": {
+    summary: "Fatture attive dell'organizzazione",
+    description: "Stato effettivo (overdue = emessa, non saldata, scaduta) e residuo da incassare.",
+    query: [
+      { name: "status", description: "draft, issued, paid, overdue o cancelled" },
+      { name: "partnerId", description: "Solo le fatture del cliente" },
+      { name: "projectId", description: "Solo le fatture del progetto" },
+      { name: "salesOrderId", description: "Solo le fatture dell'ordine" },
+    ],
+  },
+  "GET /api/customer-invoices/schedule": {
+    summary: "Scadenzario delle fatture attive",
+    description: "Fatture emesse con un residuo, per scadenza, con giorni di ritardo, fasce e totali per valuta.",
+    query: [{ name: "asOf", description: "Data di riferimento YYYY-MM-DD (predefinita: oggi)" }],
+  },
+  "GET /api/customer-invoices/revenue": {
+    summary: "Fatturato per cliente o per progetto",
+    query: [
+      { name: "groupBy", description: "partner (predefinito) o project" },
+      { name: "from", description: "Data fattura da (YYYY-MM-DD)" },
+      { name: "to", description: "Data fattura a (YYYY-MM-DD)" },
+    ],
+  },
+  "GET /api/customer-invoices/:id": { summary: "Fattura attiva con righe e incassi" },
+  "POST /api/customer-invoices": {
+    summary: "Prepara una fattura attiva in bozza",
+    description:
+      "Righe collegate a righe d'ordine (salesOrderItemId) o milestone (milestoneId); senza prezzo si fattura tutta la riga " +
+      "o il budget della milestone. 409 se si supera quanto ordinato. L'emissione resta all'utente.",
+  },
+  "PUT /api/customer-invoices/:id": { summary: "Sostituisce una bozza (testata e righe)" },
+  "DELETE /api/customer-invoices/:id": { summary: "Elimina una bozza" },
+  "POST /api/customer-invoices/:id/payments": { summary: "Registra un incasso (anche parziale)" },
+  "DELETE /api/customer-invoices/:id/payments/:paymentId": { summary: "Elimina un incasso" },
+  "GET /api/sales-orders/:id/billing": { summary: "Fatturato, incassato e stato derivato di un ordine" },
+
   "GET /api/tasks": { summary: "Elenco dei task dell'organizzazione" },
   "GET /api/tasks/:id": { summary: "Dettaglio di un task" },
   "GET /api/tasks/project/:projectId": { summary: "Task di un progetto" },

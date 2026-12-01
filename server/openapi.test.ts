@@ -23,7 +23,7 @@ function operations(doc: ReturnType<typeof buildTokenOpenApi>) {
 
 /** Le route dichiarate nei sorgenti del server, lette dal testo (senza avviare il database). */
 function sourceRoutes(): RegisteredRoute[] {
-  const files = ["routes.ts", "auth.ts", "api-token-routes.ts"];
+  const files = ["routes.ts", "auth.ts", "api-token-routes.ts", "customer-invoice-routes.ts"];
   const out: RegisteredRoute[] = [];
   for (const f of files) {
     const text = readFileSync(fileURLToPath(new URL(`./${f}`, import.meta.url)), "utf8");
@@ -196,6 +196,24 @@ describe("buildTokenOpenApi", () => {
         expect(paths.filter((p) => p === prefix || p.startsWith(prefix + "/")), prefix).toEqual([]);
       }
       expect(paths.some((p) => /^\/api\/sap-systems\/\{\w+\}\/credentials/.test(p))).toBe(false);
+    });
+
+    it("fatture attive: lettura, bozze e incassi sì; emissione e annullamento no", () => {
+      const keys = new Set(ops.map((o) => `${o.method} ${o.path}`));
+      for (const key of [
+        "get /api/customer-invoices",
+        "get /api/customer-invoices/schedule",
+        "get /api/customer-invoices/revenue",
+        "get /api/customer-invoices/{id}",
+        "post /api/customer-invoices",
+        "put /api/customer-invoices/{id}",
+        "post /api/customer-invoices/{id}/payments",
+        "get /api/sales-orders/{id}/billing",
+      ]) {
+        expect(keys.has(key), key).toBe(true);
+      }
+      expect(keys.has("post /api/customer-invoices/{id}/issue")).toBe(false);
+      expect(keys.has("post /api/customer-invoices/{id}/cancel")).toBe(false);
     });
 
     it("contiene le operazioni principali usate dagli agenti", () => {

@@ -277,8 +277,9 @@ export default function SalesOrderForm({ salesOrder, onSuccess }: SalesOrderForm
                         <SelectItem value="draft">Bozza</SelectItem>
                         <SelectItem value="sent">Inviato</SelectItem>
                         <SelectItem value="accepted">Confermato</SelectItem>
-                        <SelectItem value="invoiced">Fatturato</SelectItem>
-                        <SelectItem value="paid">Pagato</SelectItem>
+                        {/* Fatturato e pagato derivano dalle fatture attive: si vedono ma non si scelgono */}
+                        <SelectItem value="invoiced" disabled>Fatturato (dalle fatture)</SelectItem>
+                        <SelectItem value="paid" disabled>Pagato (dagli incassi)</SelectItem>
                         <SelectItem value="cancelled">Annullato</SelectItem>
                       </SelectContent>
                     </Select>

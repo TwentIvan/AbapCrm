@@ -60,6 +60,9 @@ describe("isDeniedForToken", () => {
     ["POST", "/api/logout"],
     ["GET", "/API/AI/models"],
     ["GET", "/Api/Sap-Systems/x/Credentials"],
+    ["POST", "/api/customer-invoices/abc/issue"],
+    ["POST", "/api/customer-invoices/abc/cancel"],
+    ["POST", "/API/Customer-Invoices/abc/Issue/"],
   ])("vieta %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(true);
   });
@@ -74,6 +77,11 @@ describe("isDeniedForToken", () => {
     ["GET", "/api/email-training-selections"],
     ["GET", "/api/user"],
     ["GET", "/API/Projects"],
+    ["GET", "/api/customer-invoices"],
+    ["GET", "/api/customer-invoices/schedule"],
+    ["POST", "/api/customer-invoices"],
+    ["PUT", "/api/customer-invoices/abc"],
+    ["POST", "/api/customer-invoices/abc/payments"],
   ])("ammette %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(false);
   });
