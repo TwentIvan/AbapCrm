@@ -36,6 +36,7 @@ import ProjectMilestonesPage from "@/pages/project-milestones-page";
 import ProjectHierarchyPage from "@/pages/project-hierarchy-page";
 import PurchaseOrdersPage from "@/pages/purchase-orders-page";
 import VendorInvoicesPage from "@/pages/vendor-invoices-page";
+import CustomerInvoicesPage from "@/pages/customer-invoices-page";
 import SapSystemsPage from "@/pages/sap-systems-page";
 import SapTransportPage from "@/pages/sap-transport-page";
 import { SystemCredentialsPage } from "@/pages/system-credentials-page";
@@ -95,6 +96,7 @@ function Router() {
       <ProtectedRoute path="/project-hierarchy" component={ProjectHierarchyPage} />
       <ProtectedRoute path="/purchase-orders" component={PurchaseOrdersPage} />
       <ProtectedRoute path="/vendor-invoices" component={VendorInvoicesPage} />
+      <ProtectedRoute path="/invoices" component={CustomerInvoicesPage} />
       <ProtectedRoute path="/sap-systems" component={SapSystemsPage} />
       <ProtectedRoute path="/sap-systems/new" component={SapSystemsPage} />
       <ProtectedRoute path="/sap-systems/:id/edit" component={SapSystemsPage} />
