@@ -37,7 +37,7 @@ import { storage } from "./storage";
 import { proposalDiscussionContext } from "./proposal-discussion-context";
 import { db } from "./db";
 import { sql, inArray, eq, and, or, desc, asc, isNull, aliasedTable, gte, lte } from "drizzle-orm";
-import { planTimesheetOrder, TimeEntriesAlreadyOrderedError } from "./timesheet-order";
+import { registerTimesheetOrderRoutes } from "./timesheet-order-routes";
 import { rateAgreementsInOrganization } from "./billing-scope";
 import { generateVPNAutomationScript, discoverVPNConnections, discoverAvailableVPNSoftware, testVPNConnection } from "./vpn-automation";
 import { z } from "zod";
@@ -7637,71 +7637,50 @@ PROCESSO: <testo con punti numerati>`,
     }
   });
 
-  // Ordine di vendita dalle ore (voce 411): tariffa dall'accordo tariffario valido per ogni ora, righe per progetto,
-  // tipo di lavoro e accordo, IVA del partner o dell'organizzazione, nessuna ora in due ordini.
-  // 400 input non valido, 404 partner o ore fuori perimetro, 409 ore già ordinate, 422 tariffa non risolvibile.
-  // Un eventuale hourlyRate nel corpo è ignorato: il prezzo viene solo dagli accordi.
-  app.post("/api/sales-orders/from-timesheet", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const organizationId = getOptionalOrganizationId(req);
-    if (!organizationId) return sendOrganizationRequired(res);
-    const userId = req.user!.id;
-    try {
-      const result = await planTimesheetOrder(req.body ?? {}, {
-        getPartner: async (partnerId) => {
-          const partner = await storage.getPartner(partnerId, userId, organizationId);
-          return partner ? { id: partner.id, vatRate: partner.vatRate ?? null } : undefined;
-        },
-        getOrganizationVatRate: async () => (await storage.getOrganization(organizationId))?.defaultVatRate,
-        getTimeEntries: (ids) => db.select().from(timeEntries).where(and(
-          inArray(timeEntries.id, ids),
-          eq(timeEntries.userId, userId),
-          eq(timeEntries.organizationId, organizationId),
-        )),
-        getTasks: (ids) => db.select({ id: tasks.id, title: tasks.title, projectId: tasks.projectId, taskType: tasks.taskType })
-          .from(tasks).where(inArray(tasks.id, ids)),
-        getProjects: (ids) => db.select({ id: projects.id, name: projects.name })
-          .from(projects).where(inArray(projects.id, ids)),
-        getHumanResourceId: async (entryUserId) => {
-          const [resource] = await db.select({ id: humanResources.id }).from(humanResources).where(and(
-            eq(humanResources.linkedUserId, entryUserId),
-            eq(humanResources.organizationId, organizationId),
-          )).limit(1);
-          return resource?.id;
-        },
-        // Accordi dell'organizzazione della richiesta (o senza organizzazione, precedenti): punto 11 t36.
-        getRateAgreements: () => db.select().from(rateAgreements)
-          .where(rateAgreementsInOrganization(userId, organizationId))
-          .orderBy(desc(rateAgreements.priority), desc(rateAgreements.updatedAt)),
-        findOrderedInItems: async (ids) => {
-          const rows = await db
-            .select({ salesOrderItemId: salesOrderItems.id, salesOrderId: salesOrderItems.salesOrderId, timeEntryIds: salesOrderItems.timeEntryIds })
-            .from(salesOrderItems)
-            .innerJoin(salesOrders, eq(salesOrders.id, salesOrderItems.salesOrderId))
-            .where(and(
-              eq(salesOrders.userId, userId),
-              sql`${salesOrderItems.timeEntryIds} && ARRAY[${sql.join(ids.map((id) => sql`${id}`), sql`, `)}]::text[]`,
-            ));
-          const wanted = new Set(ids);
-          return rows.flatMap((row) => (row.timeEntryIds ?? [])
-            .filter((id) => wanted.has(id))
-            .map((timeEntryId) => ({ timeEntryId, salesOrderItemId: row.salesOrderItemId, salesOrderId: row.salesOrderId })));
-        },
-      });
-      if (!result.ok) return res.status(result.status).json(result.body);
-
-      const { order, items } = await storage.createSalesOrderFromTimesheet(result.plan, { userId, organizationId });
-      res.status(201).json({ ...order, items, vatRate: result.plan.vatRate });
-    } catch (error) {
-      if (error instanceof TimeEntriesAlreadyOrderedError) {
-        return res.status(409).json({
-          error: "Alcune ore sono già in un ordine",
-          alreadyOrdered: error.timeEntryIds.map((timeEntryId) => ({ timeEntryId, salesOrderItemId: null, salesOrderId: null })),
-        });
-      }
-      console.error("Sales order conversion error:", error);
-      res.status(500).json({ error: "Impossibile creare l'ordine dalle ore" });
-    }
+  // Ordine di vendita dalle ore (voce 411): route in timesheet-order-routes.ts, qui le letture e la scrittura.
+  registerTimesheetOrderRoutes(app, {
+    planDeps: ({ userId, organizationId }) => ({
+      getPartner: async (partnerId) => {
+        const partner = await storage.getPartner(partnerId, userId, organizationId);
+        return partner ? { id: partner.id, vatRate: partner.vatRate ?? null } : undefined;
+      },
+      getOrganizationVatRate: async () => (await storage.getOrganization(organizationId))?.defaultVatRate,
+      getTimeEntries: (ids) => db.select().from(timeEntries).where(and(
+        inArray(timeEntries.id, ids),
+        eq(timeEntries.userId, userId),
+        eq(timeEntries.organizationId, organizationId),
+      )),
+      getTasks: (ids) => db.select({ id: tasks.id, title: tasks.title, projectId: tasks.projectId, taskType: tasks.taskType })
+        .from(tasks).where(inArray(tasks.id, ids)),
+      getProjects: (ids) => db.select({ id: projects.id, name: projects.name })
+        .from(projects).where(inArray(projects.id, ids)),
+      getHumanResourceId: async (entryUserId) => {
+        const [resource] = await db.select({ id: humanResources.id }).from(humanResources).where(and(
+          eq(humanResources.linkedUserId, entryUserId),
+          eq(humanResources.organizationId, organizationId),
+        )).limit(1);
+        return resource?.id;
+      },
+      // Accordi dell'organizzazione della richiesta (o senza organizzazione, precedenti): punto 11 t36.
+      getRateAgreements: () => db.select().from(rateAgreements)
+        .where(rateAgreementsInOrganization(userId, organizationId))
+        .orderBy(desc(rateAgreements.priority), desc(rateAgreements.updatedAt)),
+      findOrderedInItems: async (ids) => {
+        const rows = await db
+          .select({ salesOrderItemId: salesOrderItems.id, salesOrderId: salesOrderItems.salesOrderId, timeEntryIds: salesOrderItems.timeEntryIds })
+          .from(salesOrderItems)
+          .innerJoin(salesOrders, eq(salesOrders.id, salesOrderItems.salesOrderId))
+          .where(and(
+            eq(salesOrders.userId, userId),
+            sql`${salesOrderItems.timeEntryIds} && ARRAY[${sql.join(ids.map((id) => sql`${id}`), sql`, `)}]::text[]`,
+          ));
+        const wanted = new Set(ids);
+        return rows.flatMap((row) => (row.timeEntryIds ?? [])
+          .filter((id) => wanted.has(id))
+          .map((timeEntryId) => ({ timeEntryId, salesOrderItemId: row.salesOrderItemId, salesOrderId: row.salesOrderId })));
+      },
+    }),
+    createOrder: (plan, scope) => storage.createSalesOrderFromTimesheet(plan, scope),
   });
 
   // Sales Order Items
