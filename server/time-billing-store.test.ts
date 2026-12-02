@@ -1,0 +1,119 @@
+// Store delle ore (voce 413) contro un database finto: drizzle con il driver pg-proxy registra l'SQL generato e
+// restituisce le righe preparate dal test. Verifica le condizioni delle WHERE (stato di partenza, organizzazione).
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { getTableColumns } from "drizzle-orm";
+import { timesheets } from "@shared/schema";
+
+type Query = { sql: string; params: unknown[] };
+const h = vi.hoisted(() => ({
+  queries: [] as Array<{ sql: string; params: unknown[] }>,
+  respond: (_sql: string, _params: unknown[]): unknown[][] => [],
+}));
+
+vi.mock("./db", async () => {
+  const { drizzle } = await import("drizzle-orm/pg-proxy");
+  const schema = await import("@shared/schema");
+  const db: any = drizzle(async (sql, params) => {
+    h.queries.push({ sql, params });
+    return { rows: h.respond(sql, params) };
+  }, { schema });
+  // Il driver pg-proxy non ha transazioni: qui basta eseguire il corpo sullo stesso db.
+  db.transaction = async (fn: (tx: unknown) => unknown) => fn(db);
+  return { db };
+});
+
+import { timeApprovalDbStore, updateTimeEntryIfUnchanged } from "./time-billing-store";
+import { ApprovalConflictError } from "./time-approval-routes";
+
+const ORG = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const USER = "22222222-2222-4222-8222-222222222222";
+const TS = "88888888-8888-4888-8888-888888888888";
+const E1 = "77777777-7777-4777-8777-000000000001";
+const E2 = "77777777-7777-4777-8777-000000000002";
+const scope = { userId: USER, organizationId: ORG };
+
+/** Riga di timesheet nell'ordine delle colonne (modalità array del driver). */
+const timesheetRow = (over: Record<string, unknown> = {}) =>
+  Object.keys(getTableColumns(timesheets)).map((key) => ({ id: TS, userId: USER, status: "approved", ...over } as Record<string, unknown>)[key] ?? null);
+
+const updatesOf = (table: string) => h.queries.filter((q) => q.sql.startsWith(`update "${table}"`));
+const whereOf = (q: Query) => q.sql.slice(q.sql.indexOf(" where "));
+
+beforeEach(() => {
+  h.queries.length = 0;
+  h.respond = () => [];
+});
+
+const patch = { status: "approved" as const, approvedAt: new Date("2026-12-01T10:00:00Z"), approvedByName: "M", approvedByUserId: USER, approvalNote: null };
+
+describe("commitApproval: condizione sullo stato di partenza (punto 9 t36)", () => {
+  it("aggiorna ogni ora solo se è ancora nello stato letto, nell'organizzazione e non ordinata", async () => {
+    h.respond = (sql, params) => (sql.startsWith('update "time_entries"') ? [[params.find((p) => p === E1 || p === E2)]] : []);
+    await timeApprovalDbStore.commitApproval(scope, [
+      { id: E1, fromStatus: "submitted", approvalStatus: "approved", approvedAt: patch.approvedAt },
+      { id: E2, fromStatus: "draft", approvalStatus: "approved", approvedAt: patch.approvedAt },
+    ]);
+    const [first, second] = updatesOf("time_entries");
+    expect(whereOf(first)).toContain('"time_entries"."approval_status" = $');
+    expect(whereOf(first)).toContain('"time_entries"."organization_id" = $');
+    expect(whereOf(first)).toContain('"time_entries"."sales_order_item_id" is null');
+    expect(first.params).toEqual(expect.arrayContaining([E1, USER, ORG, "submitted"]));
+    expect(second.params).toEqual(expect.arrayContaining([E2, "draft"]));
+  });
+
+  it("ApprovalConflictError con le ore non aggiornate (cambiate nel frattempo), senza toccare il timesheet", async () => {
+    h.respond = (sql, params) => (sql.startsWith('update "time_entries"') && params.includes(E1) ? [[E1]] : []);
+    const commit = timeApprovalDbStore.commitApproval(
+      scope,
+      [
+        { id: E1, fromStatus: "submitted", approvalStatus: "approved", approvedAt: patch.approvedAt },
+        { id: E2, fromStatus: "submitted", approvalStatus: "approved", approvedAt: patch.approvedAt },
+      ],
+      { id: TS, expectedStatus: "sent", patch },
+    );
+    await expect(commit).rejects.toBeInstanceOf(ApprovalConflictError);
+    await expect(commit).rejects.toMatchObject({ timeEntryIds: [E2], timesheetChanged: false });
+    expect(updatesOf("timesheets")).toHaveLength(0);
+  });
+
+  it("aggiorna il timesheet solo se è ancora nello stato letto", async () => {
+    h.respond = (sql) => (sql.startsWith('update "timesheets"') ? [timesheetRow()] : []);
+    const saved = await timeApprovalDbStore.commitApproval(scope, [], { id: TS, expectedStatus: "sent", patch });
+    expect(saved?.id).toBe(TS);
+    const [update] = updatesOf("timesheets");
+    expect(whereOf(update)).toContain('"timesheets"."status" = $');
+    expect(update.params).toEqual(expect.arrayContaining([TS, USER, "sent"]));
+  });
+
+  it("timesheet cambiato di stato: ApprovalConflictError; timesheet sparito: undefined (404)", async () => {
+    h.respond = (sql) => (sql.startsWith('select "id" from "timesheets"') ? [[TS]] : []);
+    await expect(timeApprovalDbStore.commitApproval(scope, [], { id: TS, expectedStatus: "sent", patch }))
+      .rejects.toMatchObject({ timesheetChanged: true });
+    h.respond = () => [];
+    expect(await timeApprovalDbStore.commitApproval(scope, [], { id: TS, expectedStatus: "sent", patch })).toBeUndefined();
+  });
+});
+
+describe("updateTimeEntryIfUnchanged (PUT /api/time-entries/:id, punto 9 t36)", () => {
+  it("aggiorna solo se approvazione e riga d'ordine sono quelle lette; undefined se nessuna riga cambia", async () => {
+    const result = await updateTimeEntryIfUnchanged(
+      { id: E1, userId: USER, approvalStatus: "submitted", salesOrderItemId: null },
+      { description: "nuova" },
+    );
+    expect(result).toBeUndefined();
+    const [update] = updatesOf("time_entries");
+    expect(whereOf(update)).toContain('"time_entries"."approval_status" = $');
+    expect(whereOf(update)).toContain('"time_entries"."sales_order_item_id" is null');
+    expect(update.params).toEqual(expect.arrayContaining([E1, USER, "submitted"]));
+  });
+
+  it("su un'ora già ordinata richiede la stessa riga d'ordine", async () => {
+    await updateTimeEntryIfUnchanged(
+      { id: E1, userId: USER, approvalStatus: "approved", salesOrderItemId: "item-1" },
+      { description: "nota" },
+    );
+    const [update] = updatesOf("time_entries");
+    expect(whereOf(update)).toContain('"time_entries"."sales_order_item_id" = $');
+    expect(update.params).toEqual(expect.arrayContaining(["approved", "item-1"]));
+  });
+});

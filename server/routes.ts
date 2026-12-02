@@ -30,7 +30,7 @@ import { registerProjectPlanRoutes } from "./project-plan-routes";
 import { projectPlanDbStore } from "./project-plan-store";
 import { registerResourcePlanningRoutes } from "./resource-planning-routes";
 import { resourcePlanningDbStore } from "./resource-planning-store";
-import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore } from "./time-billing-store";
+import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore, updateTimeEntryIfUnchanged } from "./time-billing-store";
 import { checkEntryDelete, checkEntryUpdate, checkManualTimesheetStatus } from "./time-billing";
 import { registerOpenApiRoute } from "./openapi";
 import { storage } from "./storage";
@@ -4265,8 +4265,11 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
       // Ore approvate o già ordinate: durata, task, data e fatturabilità non cambiano (409).
       const lock = checkEntryUpdate(existing, update);
       if (!lock.ok) return res.status(lock.status).json(lock.body);
-      const updated = await storage.updateTimeEntry(req.params.id, update, req.user!.id);
-      if (!updated) return res.sendStatus(404);
+      // Update condizionato allo stato letto: se nel frattempo l'ora è stata approvata o ordinata, 409.
+      const updated = await updateTimeEntryIfUnchanged(existing, update);
+      if (!updated) {
+        return res.status(409).json({ error: "L'ora è cambiata nel frattempo (approvata o ordinata): ricarica e riprova", reason: "changed" });
+      }
       res.json(await freezeIfNeeded(existing, updated));
     } catch (error) {
       res.status(400).json({ error: "Invalid time entry data" });

@@ -157,8 +157,8 @@ describe("decideApproval", () => {
     expect(r).toEqual({
       ok: true,
       value: [
-        { id: E(1), approvalStatus: "submitted", approvedAt: null },
-        { id: E(2), approvalStatus: "submitted", approvedAt: null },
+        { id: E(1), fromStatus: "draft", approvalStatus: "submitted", approvedAt: null },
+        { id: E(2), fromStatus: "rejected", approvalStatus: "submitted", approvedAt: null },
       ],
     });
   });
@@ -168,8 +168,8 @@ describe("decideApproval", () => {
     expect(r).toEqual({
       ok: true,
       value: [
-        { id: E(1), approvalStatus: "approved", approvedAt: NOW },
-        { id: E(2), approvalStatus: "approved", approvedAt: NOW },
+        { id: E(1), fromStatus: "draft", approvalStatus: "approved", approvedAt: NOW },
+        { id: E(2), fromStatus: "submitted", approvalStatus: "approved", approvedAt: NOW },
       ],
     });
   });
@@ -182,7 +182,7 @@ describe("decideApproval", () => {
     });
     expect(decideApproval([approvalEntry(1, "approved")], "reopen", NOW)).toEqual({
       ok: true,
-      value: [{ id: E(1), approvalStatus: "draft", approvedAt: null }],
+      value: [{ id: E(1), fromStatus: "approved", approvalStatus: "draft", approvedAt: null }],
     });
   });
 
