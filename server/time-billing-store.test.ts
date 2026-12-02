@@ -117,3 +117,48 @@ describe("updateTimeEntryIfUnchanged (PUT /api/time-entries/:id, punto 9 t36)", 
     expect(update.params).toEqual(expect.arrayContaining(["approved", "item-1"]));
   });
 });
+
+describe("perimetro per organizzazione di timesheet e accordi (punti 10 e 11 t36)", () => {
+  it("getTimesheet filtra per utente e organizzazione", async () => {
+    await timeApprovalDbStore.getTimesheet(scope, TS);
+    const [select] = h.queries;
+    expect(select.sql).toContain('from "timesheets"');
+    expect(whereOf(select)).toContain('"timesheets"."organization_id" = $');
+    expect(select.params).toEqual(expect.arrayContaining([TS, USER, ORG]));
+  });
+
+  it("commitApproval aggiorna (e ricontrolla) il timesheet solo nell'organizzazione", async () => {
+    await timeApprovalDbStore.commitApproval(scope, [], { id: TS, expectedStatus: "sent", patch });
+    const [update] = updatesOf("timesheets");
+    expect(whereOf(update)).toContain('"timesheets"."organization_id" = $');
+    expect(update.params).toEqual(expect.arrayContaining([ORG]));
+    const recheck = h.queries.find((q) => q.sql.startsWith('select "id" from "timesheets"'))!;
+    expect(whereOf(recheck)).toContain('"timesheets"."organization_id" = $');
+  });
+
+  it("il congelamento della tariffa usa solo gli accordi dell'organizzazione dell'ora", async () => {
+    const { freezeTimeEntryRates } = await import("./time-billing-store");
+    const entry = { id: E1, userId: USER, organizationId: ORG, taskId: "task", startTime: new Date("2026-11-30T09:00:00Z") };
+    await freezeTimeEntryRates(entry as never, new Date("2026-12-01T10:00:00Z"));
+    const agreements = h.queries.find((q) => q.sql.includes('from "rate_agreements"'))!;
+    expect(whereOf(agreements)).toContain('"rate_agreements"."organization_id" = $');
+    expect(whereOf(agreements)).toContain('"rate_agreements"."organization_id" is null');
+    expect(agreements.params).toEqual(expect.arrayContaining([USER, ORG]));
+  });
+
+  it("la marginalità carica gli accordi solo dell'organizzazione (ore non congelate)", async () => {
+    const { projectFinancialsDbStore } = await import("./project-financials-store");
+    const PROJECT = "33333333-3333-4333-8333-333333333333";
+    h.respond = (sql) => {
+      if (sql.startsWith('select "id", "name"') && sql.includes('from "projects"')) return [[PROJECT, "Alfa", null, 0, true, null]];
+      // projectId, taskId, taskType, userId, startTime, duration, isRunning, isBillable, billRate, currency, costRate, ratesFrozenAt
+      if (sql.includes('from "time_entries"')) return [[PROJECT, "task", "dev", USER, "2026-11-30 09:00:00", 60, false, true, null, null, null, null]];
+      return [];
+    };
+    await projectFinancialsDbStore.load(ORG, PROJECT, new Date("2026-12-01T10:00:00Z"));
+    const agreements = h.queries.find((q) => q.sql.includes('from "rate_agreements"'))!;
+    expect(agreements).toBeDefined();
+    expect(whereOf(agreements)).toContain('"rate_agreements"."organization_id" = $');
+    expect(agreements.params).toEqual(expect.arrayContaining([USER, ORG]));
+  });
+});

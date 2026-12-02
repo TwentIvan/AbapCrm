@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { LINK_PRE_411_ORDERED_TIME_ENTRIES_SQL } from "./billing-migrations";
+import { LINK_PRE_411_ORDERED_TIME_ENTRIES_SQL, TIMESHEET_AND_RATE_AGREEMENT_ORGANIZATION_SQL } from "./billing-migrations";
 
 const dbSource = readFileSync(fileURLToPath(new URL("./db.ts", import.meta.url)), "utf8");
 const squash = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -23,5 +23,36 @@ describe("collegamento delle ore ordinate prima della 411 (punto 4 t36)", () => 
     expect(linkColumn).toBeGreaterThan(-1);
     expect(linkColumn).toBeLessThan(link);
     expect(link).toBeLessThan(approve);
+  });
+});
+
+describe("organizzazione su timesheet e accordi tariffari (punti 10 e 11 t36)", () => {
+  const sql = squash(TIMESHEET_AND_RATE_AGREEMENT_ORGANIZATION_SQL);
+
+  it("aggiunge colonne nullable in modo idempotente", () => {
+    expect(sql).toContain('ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "organization_id" uuid REFERENCES "organizations"("id");');
+    expect(sql).toContain('ALTER TABLE "rate_agreements" ADD COLUMN IF NOT EXISTS "organization_id" uuid REFERENCES "organizations"("id");');
+    expect(sql).not.toMatch(/NOT NULL|DROP /);
+  });
+
+  it("riempie solo le righe ancora senza organizzazione, senza cast JSON che possono fallire", () => {
+    const updates = sql.split("UPDATE ").slice(1);
+    expect(updates).toHaveLength(4);
+    for (const u of updates) expect(u).toMatch(/"organization_id" IS NULL/);
+    expect(sql).not.toContain("::jsonb");
+    expect(sql).toContain("'\"partnerId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"'");
+  });
+
+  it("la regex di grouping_values estrae l'id come farebbe Postgres", () => {
+    const pattern = /'"partnerId"(.*?)'\);/.exec(TIMESHEET_AND_RATE_AGREEMENT_ORGANIZATION_SQL)![0];
+    const re = new RegExp(pattern.slice(1, pattern.indexOf("');")));
+    const id = "11111111-1111-4111-8111-111111111111";
+    expect(re.exec(JSON.stringify({ partnerId: id, taskType: "dev" }))?.[1]).toBe(id);
+    expect(re.exec('{ "partnerId" : "' + id + '" }')?.[1]).toBe(id);
+    expect(re.exec(JSON.stringify({ projectId: id }))).toBeNull();
+  });
+
+  it("gira all'avvio", () => {
+    expect(dbSource).toContain("safeMigrate('timesheets_rate_agreements_organization', TIMESHEET_AND_RATE_AGREEMENT_ORGANIZATION_SQL)");
   });
 });

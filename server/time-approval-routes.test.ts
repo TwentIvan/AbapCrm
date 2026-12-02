@@ -38,7 +38,8 @@ function memoryStore() {
       Object.assign(timesheet, ts.patch);
       return timesheet;
     },
-    getTimesheet: async (userId, id) => (userId === USER && id === TS ? timesheet : undefined),
+    getTimesheet: async (scope, id) =>
+      (scope.userId === USER && id === TS && (timesheet.organizationId ?? ORG) === scope.organizationId ? timesheet : undefined),
     listForBillability: async () => billability,
   };
   return { store, entries, add, timesheet, billability };
@@ -189,6 +190,14 @@ describe("approvazione del timesheet", () => {
     expect(ok.status).toBe(200);
     expect(m.timesheet).toMatchObject({ status: "draft", approvedAt: null, approvedByName: null });
     expect(m.entries.get(E(1))!.approvalStatus).toBe("draft");
+  });
+
+  it("404 per un timesheet di un'altra organizzazione (punto 10 t36)", async () => {
+    (m.timesheet as { organizationId: string | null }).organizationId = OTHER_ORG;
+    const res = await request(appWith(m.store)).post(`/api/timesheets/${TS}/approve`).set("X-Organization-Id", ORG).send({ approvedByName: "M" });
+    expect(res.status).toBe(404);
+    expect(m.timesheet.status).toBe("sent");
+    expect(m.entries.get(E(1))!.approvalStatus).toBe("submitted");
   });
 
   it("404 per un timesheet altrui o un'ora di un'altra organizzazione", async () => {

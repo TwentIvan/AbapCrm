@@ -38,6 +38,7 @@ import { proposalDiscussionContext } from "./proposal-discussion-context";
 import { db } from "./db";
 import { sql, inArray, eq, and, or, desc, asc, isNull, aliasedTable, gte, lte } from "drizzle-orm";
 import { planTimesheetOrder, TimeEntriesAlreadyOrderedError } from "./timesheet-order";
+import { rateAgreementsInOrganization } from "./billing-scope";
 import { generateVPNAutomationScript, discoverVPNConnections, discoverAvailableVPNSoftware, testVPNConnection } from "./vpn-automation";
 import { z } from "zod";
 import { createInsertSchema } from "drizzle-zod";
@@ -4360,7 +4361,9 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
         groupSnapshots: JSON.stringify(groupSnapshots),
         totalDuration: req.body.totalDuration,
         totalEntries: req.body.totalEntries,
-        userId: req.user!.id
+        userId: req.user!.id,
+        // Organizzazione della richiesta: le route di approvazione filtrano anche per questa (punto 10 t36).
+        organizationId: getOptionalOrganizationId(req),
       });
 
       const timesheet = await storage.createTimesheet(timesheetData);
@@ -4381,6 +4384,7 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
         approvedByUserId: _approvedByUserId,
         approvalNote: _approvalNote,
         userId: _userId,
+        organizationId: _organizationId,
         id: _id,
         ...update
       } = req.body ?? {};
@@ -7665,7 +7669,10 @@ PROCESSO: <testo con punti numerati>`,
           )).limit(1);
           return resource?.id;
         },
-        getRateAgreements: () => storage.getRateAgreements(userId),
+        // Accordi dell'organizzazione della richiesta (o senza organizzazione, precedenti): punto 11 t36.
+        getRateAgreements: () => db.select().from(rateAgreements)
+          .where(rateAgreementsInOrganization(userId, organizationId))
+          .orderBy(desc(rateAgreements.priority), desc(rateAgreements.updatedAt)),
         findOrderedInItems: async (ids) => {
           const rows = await db
             .select({ salesOrderItemId: salesOrderItems.id, salesOrderId: salesOrderItems.salesOrderId, timeEntryIds: salesOrderItems.timeEntryIds })
@@ -7792,6 +7799,8 @@ PROCESSO: <testo con punti numerati>`,
       const agreementData = insertRateAgreementSchema.parse({
         ...req.body,
         userId: req.user!.id,
+        // Organizzazione della richiesta: l'accordo vale solo lì (punto 11 t36).
+        organizationId: getOptionalOrganizationId(req),
         groupingValues: JSON.stringify(req.body.groupingValues),
         validFrom: req.body.validFrom ? new Date(req.body.validFrom) : new Date(),
         validTo: req.body.validTo ? new Date(req.body.validTo) : null
@@ -7807,8 +7816,9 @@ PROCESSO: <testo con punti numerati>`,
   app.put("/api/rate-agreements/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
+      const { organizationId: _organizationId, userId: _userId, id: _id, ...body } = req.body ?? {};
       const updateData = {
-        ...req.body,
+        ...body,
         groupingValues: req.body.groupingValues ? JSON.stringify(req.body.groupingValues) : undefined,
         validFrom: req.body.validFrom ? new Date(req.body.validFrom) : undefined,
         validTo: req.body.validTo ? new Date(req.body.validTo) : undefined

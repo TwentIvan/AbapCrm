@@ -3,6 +3,7 @@
 import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { humanResources, projects, rateAgreements, tasks, timeEntries, timesheets, type InsertTimeEntry, type TimeEntry, type Timesheet } from "@shared/schema";
 import { db } from "./db";
+import { rateAgreementsInOrganization, timesheetInOrganization } from "./billing-scope";
 import { defaultIsBillable, freezeRates, isClosedEntry, shouldFreeze } from "./time-billing";
 import { ApprovalConflictError, type BillabilityRow, type TimeApprovalStore } from "./time-approval-routes";
 
@@ -27,7 +28,8 @@ export async function freezeTimeEntryRates(entry: TimeEntry, now = new Date()): 
     .from(humanResources)
     .where(and(eq(humanResources.linkedUserId, entry.userId), eq(humanResources.organizationId, entry.organizationId)))
     .limit(1);
-  const agreements = await db.select().from(rateAgreements).where(eq(rateAgreements.userId, entry.userId));
+  // Solo gli accordi dell'organizzazione dell'ora (o senza organizzazione, precedenti).
+  const agreements = await db.select().from(rateAgreements).where(rateAgreementsInOrganization(entry.userId, entry.organizationId));
   const frozen = freezeRates(
     { startTime: entry.startTime, task: task ?? undefined, project: project ?? undefined, humanResource: humanResource ?? undefined, agreements },
     now,
@@ -134,7 +136,7 @@ export const timeApprovalDbStore: TimeApprovalStore = {
       // Tutto o niente: l'errore annulla la transazione.
       if (changed.length) throw new ApprovalConflictError(changed);
       if (!timesheet) return null;
-      const owned = and(eq(timesheets.id, timesheet.id), eq(timesheets.userId, scope.userId));
+      const owned = timesheetInOrganization(timesheet.id, scope);
       const [saved] = await tx
         .update(timesheets)
         .set({ ...timesheet.patch, updatedAt: at })
@@ -152,8 +154,8 @@ export const timeApprovalDbStore: TimeApprovalStore = {
     });
   },
 
-  async getTimesheet(userId, id) {
-    const [row] = await db.select().from(timesheets).where(and(eq(timesheets.id, id), eq(timesheets.userId, userId)));
+  async getTimesheet(scope, id) {
+    const [row] = await db.select().from(timesheets).where(timesheetInOrganization(id, scope));
     return row;
   },
 

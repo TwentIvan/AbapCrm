@@ -687,6 +687,8 @@ export const timesheets = pgTable("timesheets", {
   status: timesheetStatusEnum("status").default("draft").notNull(),
   groupingFields: text("grouping_fields").array().notNull(), // ["taskId", "date"]
   timeEntryIds: text("time_entry_ids").array().notNull(), // Array degli ID time entries incluse
+  // Organizzazione del timesheet (punto 10 della revisione t36). Null solo per i timesheet precedenti non attribuibili.
+  organizationId: uuid("organization_id").references(() => organizations.id),
   groupedData: text("grouped_data").notNull(), // JSON con dati processati raggruppati (riferimento storico)
   groupSnapshots: text("group_overrides").notNull(), // JSON con snapshot statici dei gruppi {groupKey: {name, duration, entries, ...}}
   totalDuration: integer("total_duration").notNull(), // Durata totale in minuti
@@ -895,6 +897,9 @@ export const quoteItems = pgTable("quote_items", {
 export const rateAgreements = pgTable("rate_agreements", {
   id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
   userId: uuid("user_id").references(() => users.id).notNull(),
+  // Organizzazione dell'accordo (punto 11 della revisione t36). Null per gli accordi precedenti non attribuibili a
+  // un'organizzazione: valgono, come prima, in tutte le organizzazioni dell'utente.
+  organizationId: uuid("organization_id").references(() => organizations.id),
   name: text("name").notNull(), // "Cliente ABC - Progetto XYZ", "Consulenza SAP - Standard", etc.
   description: text("description"),
   

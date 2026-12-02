@@ -17,6 +17,7 @@ import {
   vendorInvoices,
 } from "@shared/schema";
 import { db } from "./db";
+import { rateAgreementsInOrganization } from "./billing-scope";
 import type { FinancialHour, ProjectFinancialsInput } from "./project-financials";
 import type { ProjectFinancialsStore } from "./project-financials-routes";
 import { freezeRates } from "./time-billing";
@@ -150,7 +151,7 @@ export const projectFinancialsDbStore: ProjectFinancialsStore = {
     const userIds = Array.from(new Set(unfrozen.map((h) => h.userId)));
     const [agreementRows, resourceRows] = userIds.length
       ? await Promise.all([
-          db.select().from(rateAgreements).where(inArray(rateAgreements.userId, userIds)),
+          db.select().from(rateAgreements).where(rateAgreementsInOrganization(userIds, organizationId)),
           db
             .select({ id: humanResources.id, hourlyCost: humanResources.hourlyCost, linkedUserId: humanResources.linkedUserId })
             .from(humanResources)

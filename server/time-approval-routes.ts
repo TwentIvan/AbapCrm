@@ -43,7 +43,8 @@ export interface TimeApprovalStore {
     updates: ApprovalUpdate[],
     timesheet?: { id: string; expectedStatus: string; patch: TimesheetApprovalPatch },
   ): Promise<Timesheet | null | undefined>;
-  getTimesheet(userId: string, id: string): Promise<Timesheet | undefined>;
+  /** Timesheet dell'utente nell'organizzazione della richiesta. */
+  getTimesheet(scope: TimeScope, id: string): Promise<Timesheet | undefined>;
   /** Ore chiuse dell'utente nell'organizzazione, filtrate per data (YYYY-MM-DD, estremi inclusi) e progetto. */
   listForBillability(scope: TimeScope, filters: { from?: string; to?: string; projectId?: string }): Promise<BillabilityRow[]>;
 }
@@ -180,7 +181,7 @@ export function registerTimeApprovalRoutes(app: Express, store: TimeApprovalStor
     if (!scope) return;
     if (!UUID.test(req.params.id)) return res.status(404).json({ error: "Timesheet non trovato" });
     try {
-      const timesheet = await store.getTimesheet(scope.userId, req.params.id);
+      const timesheet = await store.getTimesheet(scope, req.params.id);
       if (!timesheet) return res.status(404).json({ error: "Timesheet non trovato" });
 
       let patch: TimesheetApprovalPatch;

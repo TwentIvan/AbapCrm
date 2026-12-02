@@ -2,7 +2,7 @@ import { Pool, neonConfig } from '@neondatabase/serverless';
 import { drizzle } from 'drizzle-orm/neon-serverless';
 import ws from "ws";
 import * as schema from "@shared/schema";
-import { LINK_PRE_411_ORDERED_TIME_ENTRIES_SQL } from "./billing-migrations";
+import { LINK_PRE_411_ORDERED_TIME_ENTRIES_SQL, TIMESHEET_AND_RATE_AGREEMENT_ORGANIZATION_SQL } from "./billing-migrations";
 
 neonConfig.webSocketConstructor = ws;
 
@@ -671,6 +671,9 @@ export async function runStartupMigrations(): Promise<boolean> {
       UPDATE "time_entries" SET "approval_status" = 'approved', "approved_at" = COALESCE("approved_at", "updated_at")
         WHERE "sales_order_item_id" IS NOT NULL AND "approval_status" = 'draft';
     `);
+
+    // Organizzazione su timesheet e accordi tariffari (punti 10 e 11 della revisione t36). Additiva e idempotente.
+    await safeMigrate('timesheets_rate_agreements_organization', TIMESHEET_AND_RATE_AGREEMENT_ORGANIZATION_SQL);
 
     // Assenze, festività e allocazioni previsionali (voce 415). Additiva e idempotente.
     await safeMigrate('resource_time_off_holidays_allocations', `
