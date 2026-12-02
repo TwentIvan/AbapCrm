@@ -3,6 +3,7 @@ import {
   planTimesheetOrder,
   matchRateAgreement,
   isAgreementValidAt,
+  romeDay,
   resolveVatRate,
   sortByPriority,
   type RateAgreementLike,
@@ -102,13 +103,42 @@ describe("matchRateAgreement (regola di /api/rate-agreements/resolve)", () => {
 describe("isAgreementValidAt", () => {
   const a = agreement("a", "80", { partnerId: PARTNER }, {
     validFrom: new Date("2026-06-01T00:00:00Z"),
-    validTo: new Date("2026-06-30T23:59:59Z"),
+    validTo: new Date("2026-06-30T00:00:00Z"), // come lo salva il modulo: la data scelta a mezzanotte UTC
   });
   it("considera attivazione e periodo di validità alla data dell'ora", () => {
     expect(isAgreementValidAt(a, new Date("2026-06-15T10:00:00Z"))).toBe(true);
     expect(isAgreementValidAt(a, new Date("2026-05-31T10:00:00Z"))).toBe(false);
     expect(isAgreementValidAt(a, new Date("2026-07-01T10:00:00Z"))).toBe(false);
     expect(isAgreementValidAt({ ...a, isActive: false }, new Date("2026-06-15T10:00:00Z"))).toBe(false);
+  });
+
+  it("confronta i giorni di calendario a Roma con validTo incluso (punto 5 t36)", () => {
+    // validTo salvato alla mezzanotte del 30 giugno (ora di Roma, UTC+2): vale tutto il 30 giugno.
+    const june = agreement("j", "80", { partnerId: PARTNER }, {
+      validFrom: new Date("2026-06-01T15:00:00+02:00"),
+      validTo: new Date("2026-06-30T00:00:00+02:00"),
+    });
+    expect(isAgreementValidAt(june, new Date("2026-06-30T10:00:00+02:00"))).toBe(true);
+    expect(isAgreementValidAt(june, new Date("2026-06-30T23:59:00+02:00"))).toBe(true); // 21:59 UTC
+    expect(isAgreementValidAt(june, new Date("2026-07-01T00:30:00+02:00"))).toBe(false); // 22:30 UTC del 30
+    // validFrom a metà giornata: vale anche per le ore della mattina dello stesso giorno.
+    expect(isAgreementValidAt(june, new Date("2026-06-01T09:00:00+02:00"))).toBe(true);
+    expect(isAgreementValidAt(june, new Date("2026-05-31T23:30:00+02:00"))).toBe(false);
+    // Inverno (UTC+1): l'ora delle 00:30 del 1° gennaio a Roma è il 31 dicembre in UTC.
+    const year = agreement("y", "80", { partnerId: PARTNER }, {
+      validFrom: new Date("2026-01-01T00:00:00+01:00"),
+      validTo: new Date("2026-12-31T00:00:00+01:00"),
+    });
+    expect(isAgreementValidAt(year, new Date("2026-01-01T00:30:00+01:00"))).toBe(true);
+    expect(isAgreementValidAt(year, new Date("2025-12-31T23:30:00+01:00"))).toBe(false);
+    expect(isAgreementValidAt(year, new Date("2026-12-31T23:30:00+01:00"))).toBe(true);
+    expect(isAgreementValidAt(year, new Date("2027-01-01T00:10:00+01:00"))).toBe(false);
+  });
+
+  it("romeDay restituisce il giorno di calendario nel fuso di Roma", () => {
+    expect(romeDay(new Date("2026-06-30T22:30:00Z"))).toBe("2026-07-01");
+    expect(romeDay(new Date("2026-12-31T22:59:00Z"))).toBe("2026-12-31");
+    expect(romeDay("2026-12-31T23:00:00Z")).toBe("2027-01-01");
   });
 });
 

@@ -30,11 +30,23 @@ export type RateAgreementLike = {
   validTo: Date | null;
 };
 
-/** Accordo valido al momento `at`: attivo, già iniziato e non ancora scaduto. */
+const ROME_DAY = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Rome", year: "numeric", month: "2-digit", day: "2-digit" });
+
+/** Giorno di calendario (YYYY-MM-DD) del momento indicato nel fuso Europe/Rome. */
+export function romeDay(at: Date | string): string {
+  return ROME_DAY.format(new Date(at));
+}
+
+/**
+ * Accordo valido al momento `at`: attivo e con il giorno dell'ora (fuso Europe/Rome) tra il giorno di inizio e quello
+ * di fine, entrambi inclusi. Si confrontano i giorni e non gli istanti: un accordo «fino al 30 giugno» vale per
+ * tutte le ore del 30 giugno, anche se validTo è salvato a mezzanotte.
+ */
 export function isAgreementValidAt(agreement: RateAgreementLike, at: Date): boolean {
   if (!agreement.isActive) return false;
-  if (new Date(agreement.validFrom).getTime() > at.getTime()) return false;
-  if (agreement.validTo && new Date(agreement.validTo).getTime() < at.getTime()) return false;
+  const day = romeDay(at);
+  if (romeDay(agreement.validFrom) > day) return false;
+  if (agreement.validTo && romeDay(agreement.validTo) < day) return false;
   return true;
 }
 
