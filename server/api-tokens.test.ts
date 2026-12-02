@@ -60,6 +60,13 @@ describe("isDeniedForToken", () => {
     ["POST", "/api/logout"],
     ["GET", "/API/AI/models"],
     ["GET", "/Api/Sap-Systems/x/Credentials"],
+    ["POST", "/api/customer-invoices/abc/issue"],
+    ["POST", "/api/customer-invoices/abc/cancel"],
+    ["POST", "/API/Customer-Invoices/abc/Issue/"],
+    ["POST", "/api/timesheets/abc/approve"],
+    ["POST", "/api/timesheets/abc/reject"],
+    ["POST", "/api/timesheets/abc/reopen"],
+    ["POST", "/api/time-entries/approval"],
   ])("vieta %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(true);
   });
@@ -74,6 +81,23 @@ describe("isDeniedForToken", () => {
     ["GET", "/api/email-training-selections"],
     ["GET", "/api/user"],
     ["GET", "/API/Projects"],
+    ["GET", "/api/customer-invoices"],
+    ["GET", "/api/customer-invoices/schedule"],
+    ["POST", "/api/customer-invoices"],
+    ["PUT", "/api/customer-invoices/abc"],
+    ["POST", "/api/customer-invoices/abc/payments"],
+    ["GET", "/api/time-entries/billability"],
+    ["PUT", "/api/time-entries/abc"],
+    ["GET", "/api/projects/abc/financials"],
+    ["GET", "/api/projects/batch-financials"],
+    ["GET", "/api/resource-planner"],
+    ["GET", "/api/resource-planner/earliest-start"],
+    ["GET", "/api/projects/abc/plan"],
+    ["POST", "/api/task-dependencies"],
+    ["POST", "/api/projects/abc/baselines"],
+    ["POST", "/api/resource-time-off"],
+    ["POST", "/api/organization-holidays/national"],
+    ["PUT", "/api/resource-allocations/abc"],
   ])("ammette %s %s", (method, path) => {
     expect(isDeniedForToken(method, path)).toBe(false);
   });

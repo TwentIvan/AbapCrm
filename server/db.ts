@@ -547,6 +547,218 @@ export async function runStartupMigrations(): Promise<boolean> {
       CREATE INDEX IF NOT EXISTS "api_token_write_audit_org_idx" ON "api_token_write_audit" ("organization_id", "created_at");
     `);
 
+    // Ordine da timesheet (voce 411): aliquota IVA dell'organizzazione con eccezione sul partner e collegamento
+    // dell'ora alla riga d'ordine, così la stessa ora non finisce in due ordini. Additiva e idempotente.
+    await safeMigrate('timesheet_order_vat_and_time_entry_link', `
+      ALTER TABLE "organizations" ADD COLUMN IF NOT EXISTS "default_vat_rate" numeric(5, 2) NOT NULL DEFAULT 22.00;
+      ALTER TABLE "partners" ADD COLUMN IF NOT EXISTS "vat_rate" numeric(5, 2);
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "sales_order_item_id" uuid
+        REFERENCES "sales_order_items"("id") ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS "time_entries_sales_order_item_idx" ON "time_entries" ("sales_order_item_id");
+    `);
+
+    // Fatture attive e incassi (voce 412): registro delle fatture emesse dal gestionale fiscale, righe collegate a
+    // righe d'ordine o milestone, incassi parziali. Additiva e idempotente.
+    await safeMigrate('customer_invoices_and_payments', `
+      DO $$ BEGIN
+        CREATE TYPE "customer_invoice_status" AS ENUM ('draft', 'issued', 'paid', 'overdue', 'cancelled');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      CREATE TABLE IF NOT EXISTS "customer_invoices" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "partner_id" uuid NOT NULL REFERENCES "partners"("id"),
+        "sales_order_id" uuid REFERENCES "sales_orders"("id") ON DELETE SET NULL,
+        "project_id" uuid REFERENCES "projects"("id") ON DELETE SET NULL,
+        "invoice_number" text,
+        "fiscal_year" integer,
+        "sequence" integer,
+        "external_reference" text,
+        "status" "customer_invoice_status" NOT NULL DEFAULT 'draft',
+        "issue_date" date NOT NULL,
+        "due_date" date NOT NULL,
+        "subtotal" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "tax_amount" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "total_amount" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "paid_amount" numeric(12, 2) NOT NULL DEFAULT 0.00,
+        "currency" text NOT NULL DEFAULT 'EUR',
+        "description" text,
+        "notes" text,
+        "issued_at" timestamp,
+        "issued_by" uuid REFERENCES "users"("id"),
+        "paid_at" date,
+        "cancelled_at" timestamp,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        "updated_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS "customer_invoices_org_year_number_idx"
+        ON "customer_invoices" ("organization_id", "fiscal_year", "invoice_number");
+      CREATE INDEX IF NOT EXISTS "customer_invoices_org_status_idx" ON "customer_invoices" ("organization_id", "status");
+      CREATE INDEX IF NOT EXISTS "customer_invoices_sales_order_idx" ON "customer_invoices" ("sales_order_id");
+
+      CREATE TABLE IF NOT EXISTS "customer_invoice_items" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "customer_invoice_id" uuid NOT NULL REFERENCES "customer_invoices"("id") ON DELETE CASCADE,
+        "line_number" integer NOT NULL,
+        "description" text NOT NULL,
+        "quantity" numeric(10, 2) NOT NULL,
+        "unit_price" numeric(12, 2) NOT NULL,
+        "vat_rate" numeric(5, 2) NOT NULL,
+        "line_total" numeric(12, 2) NOT NULL,
+        "tax_amount" numeric(12, 2) NOT NULL,
+        "sales_order_item_id" uuid REFERENCES "sales_order_items"("id") ON DELETE SET NULL,
+        "milestone_id" uuid REFERENCES "project_milestones"("id") ON DELETE SET NULL,
+        "project_id" uuid REFERENCES "projects"("id") ON DELETE SET NULL,
+        "created_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS "customer_invoice_items_invoice_idx" ON "customer_invoice_items" ("customer_invoice_id");
+      CREATE INDEX IF NOT EXISTS "customer_invoice_items_order_item_idx" ON "customer_invoice_items" ("sales_order_item_id");
+      CREATE INDEX IF NOT EXISTS "customer_invoice_items_milestone_idx" ON "customer_invoice_items" ("milestone_id");
+
+      CREATE TABLE IF NOT EXISTS "customer_payments" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "customer_invoice_id" uuid NOT NULL REFERENCES "customer_invoices"("id") ON DELETE CASCADE,
+        "amount" numeric(12, 2) NOT NULL,
+        "payment_date" date NOT NULL,
+        "method" text,
+        "reference" text,
+        "notes" text,
+        "created_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS "customer_payments_invoice_idx" ON "customer_payments" ("customer_invoice_id");
+    `);
+
+    // Ore fatturabili, approvazione e tariffa congelata (voce 413). Additiva e idempotente.
+    // ADD VALUE a parte: un nuovo valore di enum non si può usare nella stessa transazione che lo aggiunge.
+    await safeMigrate('timesheet_status_approved', `
+      ALTER TYPE "timesheet_status" ADD VALUE IF NOT EXISTS 'approved';
+    `);
+    await safeMigrate('time_entries_billing_and_approval', `
+      DO $$ BEGIN
+        CREATE TYPE "time_approval_status" AS ENUM ('draft', 'submitted', 'approved', 'rejected');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "is_billable" boolean NOT NULL DEFAULT true;
+      ALTER TABLE "tasks" ADD COLUMN IF NOT EXISTS "is_billable" boolean;
+      ALTER TABLE "human_resources" ADD COLUMN IF NOT EXISTS "hourly_cost" numeric(10, 2);
+
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "is_billable" boolean NOT NULL DEFAULT true;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "approval_status" "time_approval_status" NOT NULL DEFAULT 'draft';
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "approved_at" timestamp;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "bill_rate" numeric(10, 2);
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "bill_rate_currency" text;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "rate_agreement_id" uuid
+        REFERENCES "rate_agreements"("id") ON DELETE SET NULL;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "rate_partner_id" uuid;
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "cost_rate" numeric(10, 2);
+      ALTER TABLE "time_entries" ADD COLUMN IF NOT EXISTS "rates_frozen_at" timestamp;
+      CREATE INDEX IF NOT EXISTS "time_entries_approval_idx" ON "time_entries" ("organization_id", "approval_status");
+
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approved_at" timestamp;
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approved_by_name" text;
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approved_by_user_id" uuid REFERENCES "users"("id");
+      ALTER TABLE "timesheets" ADD COLUMN IF NOT EXISTS "approval_note" text;
+
+      -- Le ore già ordinate prima della voce 413 erano state accettate: risultano approvate.
+      UPDATE "time_entries" SET "approval_status" = 'approved', "approved_at" = COALESCE("approved_at", "updated_at")
+        WHERE "sales_order_item_id" IS NOT NULL AND "approval_status" = 'draft';
+    `);
+
+    // Assenze, festività e allocazioni previsionali (voce 415). Additiva e idempotente.
+    await safeMigrate('resource_time_off_holidays_allocations', `
+      DO $$ BEGIN
+        CREATE TYPE "time_off_type" AS ENUM ('vacation', 'leave', 'sick', 'training', 'other');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+      DO $$ BEGIN
+        CREATE TYPE "resource_allocation_status" AS ENUM ('tentative', 'confirmed');
+      EXCEPTION WHEN duplicate_object THEN null; END $$;
+
+      CREATE TABLE IF NOT EXISTS "resource_time_off" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "human_resource_id" uuid NOT NULL REFERENCES "human_resources"("id") ON DELETE CASCADE,
+        "start_date" date NOT NULL,
+        "end_date" date NOT NULL,
+        "type" "time_off_type" NOT NULL DEFAULT 'vacation',
+        "hours_per_day" real,
+        "notes" text,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        "updated_at" timestamp NOT NULL DEFAULT now(),
+        CONSTRAINT "resource_time_off_dates_check" CHECK ("end_date" >= "start_date"),
+        CONSTRAINT "resource_time_off_hours_check" CHECK ("hours_per_day" IS NULL OR "hours_per_day" > 0)
+      );
+      CREATE INDEX IF NOT EXISTS "resource_time_off_resource_idx" ON "resource_time_off" ("organization_id", "human_resource_id");
+
+      CREATE TABLE IF NOT EXISTS "organization_holidays" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "date" date NOT NULL,
+        "name" text NOT NULL,
+        "recurring" boolean NOT NULL DEFAULT false,
+        "created_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS "organization_holidays_org_date_idx" ON "organization_holidays" ("organization_id", "date");
+
+      CREATE TABLE IF NOT EXISTS "resource_allocations" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "human_resource_id" uuid REFERENCES "human_resources"("id") ON DELETE CASCADE,
+        "role" text,
+        "project_id" uuid REFERENCES "projects"("id") ON DELETE CASCADE,
+        "deal_id" uuid REFERENCES "deals"("id") ON DELETE CASCADE,
+        "start_date" date NOT NULL,
+        "end_date" date NOT NULL,
+        "hours" numeric(8, 2) NOT NULL,
+        "status" "resource_allocation_status" NOT NULL DEFAULT 'tentative',
+        "notes" text,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        "updated_at" timestamp NOT NULL DEFAULT now(),
+        CONSTRAINT "resource_allocations_who_check" CHECK (("human_resource_id" IS NULL) <> ("role" IS NULL)),
+        CONSTRAINT "resource_allocations_target_check" CHECK (("project_id" IS NULL) <> ("deal_id" IS NULL)),
+        CONSTRAINT "resource_allocations_dates_check" CHECK ("end_date" >= "start_date"),
+        CONSTRAINT "resource_allocations_hours_check" CHECK ("hours" > 0)
+      );
+      CREATE INDEX IF NOT EXISTS "resource_allocations_org_idx" ON "resource_allocations" ("organization_id", "start_date");
+    `);
+
+    // Dipendenze tra task e baseline del piano (voce 416). Additiva e idempotente.
+    await safeMigrate('task_dependencies_project_baselines', `
+      CREATE TABLE IF NOT EXISTS "task_dependencies" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "predecessor_task_id" uuid NOT NULL REFERENCES "tasks"("id") ON DELETE CASCADE,
+        "successor_task_id" uuid NOT NULL REFERENCES "tasks"("id") ON DELETE CASCADE,
+        "type" text NOT NULL DEFAULT 'finish_to_start',
+        "lag_days" integer NOT NULL DEFAULT 0,
+        "created_at" timestamp NOT NULL DEFAULT now(),
+        CONSTRAINT "task_dependencies_type_check" CHECK ("type" = 'finish_to_start'),
+        CONSTRAINT "task_dependencies_self_check" CHECK ("predecessor_task_id" <> "successor_task_id"),
+        CONSTRAINT "task_dependencies_lag_check" CHECK ("lag_days" BETWEEN -365 AND 365)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS "task_dependencies_pair_idx" ON "task_dependencies" ("predecessor_task_id", "successor_task_id");
+      CREATE INDEX IF NOT EXISTS "task_dependencies_successor_idx" ON "task_dependencies" ("successor_task_id");
+
+      CREATE TABLE IF NOT EXISTS "project_baselines" (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "organization_id" uuid NOT NULL REFERENCES "organizations"("id"),
+        "user_id" uuid NOT NULL REFERENCES "users"("id"),
+        "project_id" uuid NOT NULL REFERENCES "projects"("id") ON DELETE CASCADE,
+        "sales_order_id" uuid REFERENCES "sales_orders"("id") ON DELETE SET NULL,
+        "name" text NOT NULL,
+        "note" text,
+        "items" jsonb NOT NULL,
+        "captured_at" timestamp NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS "project_baselines_project_idx" ON "project_baselines" ("organization_id", "project_id");
+    `);
+
     client.release();
     return true;
   } catch (error) {

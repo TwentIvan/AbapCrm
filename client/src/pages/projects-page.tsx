@@ -37,6 +37,7 @@ import AuditHistory from "@/components/ui/audit-history";
 import { MessageHistory } from "@/components/ui/message-history";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useEntityFieldMetadata, metadataToAvailableColumns } from "@/hooks/use-entity-field-metadata";
+import { formatMoney, formatPercent, isNegative, type ProjectFinancialsSummary } from "@/lib/project-financials";
 
 const statusColors = {
   planning: "bg-primary/10 text-primary",
@@ -208,6 +209,15 @@ export default function ProjectsPage() {
     queryFn: getQueryFn({ on401: "throw" }),
     enabled: !!currentOrganizationId && projects.length > 0,
     staleTime: 5 * 60 * 1000, // 5 minutes
+    refetchOnMount: true,
+  });
+
+  // Marginalità (voce 414): margine e budget consumato di ogni progetto dell'organizzazione
+  const { data: financialsData = {} } = useQuery<Record<string, ProjectFinancialsSummary>>({
+    queryKey: ["/api/projects/batch-financials"],
+    queryFn: getQueryFn({ on401: "throw" }),
+    enabled: !!currentOrganizationId && projects.length > 0,
+    staleTime: 5 * 60 * 1000,
     refetchOnMount: true,
   });
 
@@ -497,6 +507,32 @@ export default function ProjectsPage() {
       sortable: true,
       searchable: false,
       render: (project: Project) => `${project.progress}%`
+    },
+    {
+      key: "margin",
+      label: "Margine",
+      sortable: false,
+      searchable: false,
+      group: "computed" as const,
+      render: (project: Project) => {
+        const f = financialsData[project.id];
+        if (!f) return <span className="text-muted-foreground text-xs">-</span>;
+        const alert = f.aheadOfProgress || f.warnings.includes("forecast_over_budget");
+        const title = [
+          `Ricavo consuntivato ${formatMoney(f.revenue, f.currency)}, costo ${formatMoney(f.cost, f.currency)}`,
+          `Budget consumato ${formatPercent(f.budgetConsumedPercent)} con avanzamento ${formatPercent(f.progressPercent)}`,
+          `Margine stimato a finire ${formatMoney(f.estimatedMargin, f.currency)}`,
+        ].join("\n");
+        return (
+          <span className="flex items-center gap-1 text-sm" title={title} data-testid={`text-margin-${project.id}`}>
+            <span className={isNegative(f.margin) ? "text-destructive font-medium" : ""}>
+              {formatMoney(f.margin, f.currency)}
+            </span>
+            {f.marginPercent !== null && <span className="text-xs text-muted-foreground">({formatPercent(f.marginPercent)})</span>}
+            {alert && <AlertTriangle className="h-3.5 w-3.5 text-destructive" aria-label="Budget consumato oltre l'avanzamento" />}
+          </span>
+        );
+      },
     },
     {
       key: "tasks",

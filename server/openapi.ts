@@ -47,6 +47,52 @@ const OPERATION_DOCS: Record<string, OperationDoc> = {
   "DELETE /api/projects/:id": { summary: "Elimina un progetto" },
   "GET /api/projects/:id/relationships": { summary: "Entità collegate al progetto" },
   "GET /api/projects/:id/related-data": { summary: "Conteggio dei dati collegati al progetto" },
+  "GET /api/projects/:id/financials": {
+    summary: "Economia del progetto: ricavi, costi, margine, budget consumato e stima a finire",
+    description:
+      "Ricavo ordinato (righe d'ordine) e consuntivato (ore fatturabili alla tariffa congelata o attuale + fatturato non da " +
+      "ore), costo interno (ore × costo orario) ed esterno (fatture fornitori; residuo degli ordini di acquisto nella stima), " +
+      "margine, budget consumato rispetto all'avanzamento, proiezione a finire dalle ore residue dei task e avvisi.",
+  },
+  "GET /api/projects/batch-financials": {
+    summary: "Sintesi della marginalità di tutti i progetti dell'organizzazione (margine, budget consumato, avvisi)",
+  },
+
+  "GET /api/customer-invoices": {
+    summary: "Fatture attive dell'organizzazione",
+    description: "Stato effettivo (overdue = emessa, non saldata, scaduta) e residuo da incassare.",
+    query: [
+      { name: "status", description: "draft, issued, paid, overdue o cancelled" },
+      { name: "partnerId", description: "Solo le fatture del cliente" },
+      { name: "projectId", description: "Solo le fatture del progetto" },
+      { name: "salesOrderId", description: "Solo le fatture dell'ordine" },
+    ],
+  },
+  "GET /api/customer-invoices/schedule": {
+    summary: "Scadenzario delle fatture attive",
+    description: "Fatture emesse con un residuo, per scadenza, con giorni di ritardo, fasce e totali per valuta.",
+    query: [{ name: "asOf", description: "Data di riferimento YYYY-MM-DD (predefinita: oggi)" }],
+  },
+  "GET /api/customer-invoices/revenue": {
+    summary: "Fatturato per cliente o per progetto",
+    query: [
+      { name: "groupBy", description: "partner (predefinito) o project" },
+      { name: "from", description: "Data fattura da (YYYY-MM-DD)" },
+      { name: "to", description: "Data fattura a (YYYY-MM-DD)" },
+    ],
+  },
+  "GET /api/customer-invoices/:id": { summary: "Fattura attiva con righe e incassi" },
+  "POST /api/customer-invoices": {
+    summary: "Prepara una fattura attiva in bozza",
+    description:
+      "Righe collegate a righe d'ordine (salesOrderItemId) o milestone (milestoneId); senza prezzo si fattura tutta la riga " +
+      "o il budget della milestone. 409 se si supera quanto ordinato. L'emissione resta all'utente.",
+  },
+  "PUT /api/customer-invoices/:id": { summary: "Sostituisce una bozza (testata e righe)" },
+  "DELETE /api/customer-invoices/:id": { summary: "Elimina una bozza" },
+  "POST /api/customer-invoices/:id/payments": { summary: "Registra un incasso (anche parziale)" },
+  "DELETE /api/customer-invoices/:id/payments/:paymentId": { summary: "Elimina un incasso" },
+  "GET /api/sales-orders/:id/billing": { summary: "Fatturato, incassato e stato derivato di un ordine" },
 
   "GET /api/tasks": { summary: "Elenco dei task dell'organizzazione" },
   "GET /api/tasks/:id": { summary: "Dettaglio di un task" },
@@ -141,8 +187,97 @@ const OPERATION_DOCS: Record<string, OperationDoc> = {
   "GET /api/time-entries": { summary: "Elenco delle registrazioni di tempo" },
   "GET /api/time-entries/task/:taskId": { summary: "Registrazioni di tempo di un task" },
   "POST /api/time-entries": { summary: "Crea una registrazione di tempo" },
-  "PUT /api/time-entries/:id": { summary: "Aggiorna una registrazione di tempo" },
-  "DELETE /api/time-entries/:id": { summary: "Elimina una registrazione di tempo" },
+  "PUT /api/time-entries/:id": {
+    summary: "Aggiorna una registrazione di tempo (durata, task, data e fatturabilità bloccati se approvata o ordinata)",
+  },
+  "DELETE /api/time-entries/:id": { summary: "Elimina una registrazione di tempo (409 se approvata o già ordinata)" },
+  "GET /api/time-entries/billability": {
+    summary: "Tasso di fatturabilità, valore alla tariffa congelata e costo delle ore, in totale e per progetto",
+    description: "Ore chiuse dell'utente nell'organizzazione. Tasso = ore fatturabili / ore totali.",
+    query: [
+      { name: "from", description: "Data dell'ora da (YYYY-MM-DD)" },
+      { name: "to", description: "Data dell'ora a (YYYY-MM-DD)" },
+      { name: "projectId", description: "Solo le ore del progetto" },
+    ],
+  },
+
+  "GET /api/resource-planner": {
+    summary: "Resource planner di squadra: capacità (meno festività e assenze), domanda da task e allocazioni, saturazione",
+    description:
+      "Vista per organizzazione (non per utente). Capacità = ore settimanali / 5 nei giorni lavorativi, meno festività " +
+      "dell'organizzazione e assenze. Domanda = ore residue dei task assegnati + allocazioni previsionali; quelle da " +
+      "trattativa pesate con la probabilità della fase. I task senza date sono nel contenitore «non pianificato».",
+    query: [
+      { name: "startDate", description: "Inizio (YYYY-MM-DD, incluso)" },
+      { name: "endDate", description: "Fine (YYYY-MM-DD, esclusa)" },
+      { name: "granularity", description: "day, week (predefinito) o month" },
+      { name: "scenario", description: "weighted (predefinito), confirmed o full (tutte le trattative aperte vinte)" },
+    ],
+  },
+  "GET /api/resource-planner/earliest-start": {
+    summary: "Quando posso iniziare un nuovo progetto: prima data con capacità libera sufficiente, per risorsa",
+    query: [
+      { name: "hoursPerWeek", description: "Ore settimanali richieste" },
+      { name: "weeks", description: "Settimane consecutive (1-52, predefinito 1)" },
+      { name: "from", description: "Data da cui cercare (YYYY-MM-DD, predefinito oggi)" },
+      { name: "role", description: "Solo le risorse con questo ruolo" },
+      { name: "resourceId", description: "Solo questa risorsa" },
+      { name: "scenario", description: "weighted (predefinito), confirmed o full" },
+    ],
+  },
+  "GET /api/resource-time-off": {
+    summary: "Assenze delle risorse dell'organizzazione (ferie, permessi, malattia, formazione)",
+    query: [
+      { name: "humanResourceId", description: "Solo le assenze della risorsa" },
+      { name: "from", description: "Assenze che finiscono da questa data (YYYY-MM-DD)" },
+      { name: "to", description: "Assenze che iniziano entro questa data (YYYY-MM-DD)" },
+    ],
+  },
+  "POST /api/resource-time-off": { summary: "Registra un'assenza (409 se si sovrappone a un'altra della stessa risorsa)" },
+  "PUT /api/resource-time-off/:id": { summary: "Modifica un'assenza" },
+  "DELETE /api/resource-time-off/:id": { summary: "Elimina un'assenza" },
+  "GET /api/organization-holidays": { summary: "Calendario delle festività dell'organizzazione" },
+  "POST /api/organization-holidays": { summary: "Aggiunge una festività (409 se la data c'è già)" },
+  "POST /api/organization-holidays/national": { summary: "Aggiunge le festività nazionali italiane mancanti dell'anno" },
+  "PUT /api/organization-holidays/:id": { summary: "Modifica una festività" },
+  "DELETE /api/organization-holidays/:id": { summary: "Elimina una festività" },
+  "GET /api/resource-allocations": {
+    summary: "Allocazioni previsionali di risorse o ruoli su progetti e trattative",
+    query: [
+      { name: "humanResourceId", description: "Solo le allocazioni della risorsa" },
+      { name: "projectId", description: "Solo le allocazioni del progetto" },
+      { name: "dealId", description: "Solo le allocazioni della trattativa" },
+      { name: "status", description: "tentative o confirmed" },
+    ],
+  },
+  "POST /api/resource-allocations": {
+    summary: "Prenota una risorsa o un ruolo su un progetto o una trattativa (ore totali nel periodo)",
+    description: "Risorsa oppure ruolo, progetto oppure trattativa. 409 su trattativa persa.",
+  },
+  "PUT /api/resource-allocations/:id": { summary: "Modifica un'allocazione" },
+  "DELETE /api/resource-allocations/:id": { summary: "Elimina un'allocazione" },
+
+  "GET /api/projects/:id/plan": {
+    summary: "Piano del progetto: sequenza dei task, task bloccati, dipendenze e scostamento dalla baseline",
+    description:
+      "Passata in avanti sui task in ordine di dipendenza (fine-inizio con ritardo in giorni di calendario): inizio e fine " +
+      "previsti, spostamento, violazioni della sequenza, task bloccati da predecessori non completati. Con una baseline: " +
+      "scostamento di date (fine prevista meno fine in baseline) e ore stimate per milestone e task.",
+    query: [{ name: "baselineId", description: "Baseline con cui confrontare (predefinita la più recente)" }],
+  },
+  "POST /api/task-dependencies": {
+    summary: "Collega due task dello stesso progetto (fine-inizio, ritardo in giorni)",
+    description: "predecessorTaskId, successorTaskId, lagDays (negativo = anticipo). 409 se il legame esiste già o crea un ciclo.",
+  },
+  "PATCH /api/task-dependencies/:id": { summary: "Modifica il ritardo in giorni di una dipendenza" },
+  "DELETE /api/task-dependencies/:id": { summary: "Elimina una dipendenza tra task" },
+  "GET /api/projects/:id/baselines": { summary: "Baseline del progetto, dalla più recente" },
+  "POST /api/projects/:id/baselines": {
+    summary: "Fotografa date e stime di milestone e task del progetto (baseline, di solito all'ordine)",
+    description: "name, note e salesOrderId facoltativi. 409 se il progetto non ha né milestone né task.",
+  },
+  "GET /api/projects/:id/baselines/:baselineId": { summary: "Baseline con le voci fotografate" },
+  "DELETE /api/projects/:id/baselines/:baselineId": { summary: "Elimina una baseline" },
 
   "GET /api/context-packs/:scopeType": { summary: "Context pack dell'ambito (senza id)" },
   "GET /api/context-packs/:scopeType/:scopeId": { summary: "Context pack di un'entità" },

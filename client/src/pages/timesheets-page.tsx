@@ -16,7 +16,10 @@ import { Trash2, Clock, Calendar, Eye, List, Grid3X3, Building, Check } from "lu
 import { formatDistanceToNow } from "date-fns";
 import { it } from "date-fns/locale";
 import type { Timesheet, Project, Deal, Partner } from "@shared/schema";
-import { apiRequest } from "@/lib/queryClient";
+import { apiRequest, getCurrentOrganizationId } from "@/lib/queryClient";
+import { describeTimesheetOrderError } from "@/lib/timesheet-order-errors";
+import { TimesheetApprovalPanel } from "@/components/timesheet/timesheet-approval-panel";
+import { apiErrorMessage } from "@/lib/time-approval";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -117,16 +120,18 @@ export default function TimesheetsPage() {
       // Only invalidate, don't force refetch to avoid loops
       queryClient.invalidateQueries({ queryKey: ["/api/timesheets"] });
       queryClient.invalidateQueries({ queryKey: ["/api/timesheets", variables.id] });
+      // Inviato al cliente: le ore passano in approvazione
+      queryClient.invalidateQueries({ queryKey: ["/api/time-entries"] });
       
       toast({
         title: "✓ Timesheet aggiornato",
         description: "I totali sono stati aggiornati con successo.",
       });
     },
-    onError: () => {
+    onError: (error) => {
       toast({
         title: "Errore",
-        description: "Impossibile aggiornare il timesheet.",
+        description: apiErrorMessage(error, "Impossibile aggiornare il timesheet."),
         variant: "destructive",
       });
     },
@@ -143,11 +148,11 @@ export default function TimesheetsPage() {
     
     setConvertingToSalesOrder(timesheet.id);
     try {
-      // Check if timesheet is in correct status for conversion
-      if (timesheet.status !== "to_send") {
+      // Voce 413: si ordinano solo ore approvate dal cliente
+      if (timesheet.status !== "approved") {
         toast({
-          title: "Stato non valido",
-          description: "Il timesheet deve essere in stato 'Da inviare' per poter essere convertito",
+          title: "Timesheet non approvato",
+          description: "Registra l'approvazione del cliente prima di creare l'ordine",
           variant: "destructive",
         });
         return;
@@ -233,24 +238,25 @@ export default function TimesheetsPage() {
         return;
       }
 
-      // Convert to sales order using the API endpoint
+      // Converte le ore in ordine: tariffe dagli accordi tariffari, IVA dell'organizzazione o del partner
+      const orgId = getCurrentOrganizationId();
       const salesOrderResponse = await fetch('/api/sales-orders/from-timesheet', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...(orgId ? { 'X-Organization-Id': orgId } : {}),
         },
         credentials: 'include',
         body: JSON.stringify({
           timeEntryIds: allTimeEntryIds,
           partnerId: project.clientId,
           description: `Ordine generato da Timesheet: ${timesheet.name}`,
-          hourlyRate: "50" // Default rate
         })
       });
 
       if (!salesOrderResponse.ok) {
-        const error = await salesOrderResponse.json();
-        throw new Error(error.error || 'Failed to create sales order');
+        const error = await salesOrderResponse.json().catch(() => ({}));
+        throw new Error(describeTimesheetOrderError(salesOrderResponse.status, error));
       }
 
       const salesOrder = await salesOrderResponse.json();
@@ -258,15 +264,13 @@ export default function TimesheetsPage() {
       // Invalidate sales orders cache
       queryClient.invalidateQueries({ queryKey: ["/api/sales-orders"] });
       
-      // Update timesheet status to "sent" after successful conversion
-      await updateTimesheetMutation.mutateAsync({
-        id: timesheet.id,
-        data: { status: "sent" }
-      });
+      // Il timesheet resta «Approvato»: le ore ora sono collegate all'ordine e non si ordinano due volte.
+      queryClient.invalidateQueries({ queryKey: ["/api/time-entries"] });
+      const excluded: number = Array.isArray(salesOrder.excludedTimeEntryIds) ? salesOrder.excludedTimeEntryIds.length : 0;
 
       toast({
         title: "✓ Ordine di vendita creato",
-        description: `Ordine ${salesOrder.orderNumber} creato con successo`,
+        description: `Ordine ${salesOrder.orderNumber} creato con successo${excluded ? ` (${excluded} ${excluded === 1 ? "ora non fatturabile esclusa" : "ore non fatturabili escluse"})` : ""}`,
       });
 
     } catch (error) {
@@ -366,13 +370,15 @@ export default function TimesheetsPage() {
           draft: "Bozza",
           to_send: "Da inviare", 
           sent: "Inviato",
-          invoiced: "Fatturato"
+          invoiced: "Fatturato",
+          approved: "Approvato",
         };
         const statusColors = {
           draft: "bg-muted text-foreground",
           to_send: "bg-warning/10 text-warning",
           sent: "bg-primary/10 text-primary", 
-          invoiced: "bg-success/10 text-success"
+          invoiced: "bg-success/10 text-success",
+          approved: "bg-success/10 text-success",
         };
         return (
           <Badge 
@@ -671,9 +677,10 @@ function TimesheetDetailDialog({
       onTimesheetUpdate();
       toast({ title: "✓ Time entry eliminata dal timesheet" });
     },
-    onError: () => {
+    onError: (error) => {
       toast({
         title: "Errore nell'eliminazione della time entry",
+        description: apiErrorMessage(error, "Impossibile eliminare l'ora"),
         variant: "destructive",
       });
     },
@@ -688,9 +695,10 @@ function TimesheetDetailDialog({
       onTimesheetUpdate();
       toast({ title: "✓ Time entry aggiornata" });
     },
-    onError: () => {
+    onError: (error) => {
       toast({
         title: "Errore nell'aggiornamento della time entry",
+        description: apiErrorMessage(error, "Impossibile aggiornare l'ora"),
         variant: "destructive",
       });
     },
@@ -811,11 +819,12 @@ function TimesheetDetailDialog({
           <div className="flex items-center justify-between">
             <div>
               <h4 className="text-sm font-medium text-foreground mb-1">Stato Timesheet</h4>
-              <p className="text-xs text-muted-foreground">Il timesheet può essere convertito solo quando è "Da inviare"</p>
+              <p className="text-xs text-muted-foreground">Inviato al cliente, le ore passano in approvazione; l'ordine si crea dal timesheet approvato</p>
             </div>
             <div className="flex items-center gap-2">
               <Select 
                 value={timesheet.status || "draft"}
+                disabled={timesheet.status === "approved"}
                 onValueChange={(value) => {
                   updateTimesheetMutation.mutate({
                     id: timesheet.id,
@@ -831,11 +840,14 @@ function TimesheetDetailDialog({
                   <SelectItem value="to_send">Da inviare</SelectItem>
                   <SelectItem value="sent">Inviato</SelectItem>
                   <SelectItem value="invoiced">Fatturato</SelectItem>
+                  {timesheet.status === "approved" && <SelectItem value="approved">Approvato</SelectItem>}
                 </SelectContent>
               </Select>
             </div>
           </div>
         </div>
+
+        <TimesheetApprovalPanel timesheet={timesheet} entries={timeEntries} onChanged={onTimesheetUpdate} />
 
         {/* Conversion Actions */}
         <div className="flex justify-end gap-3 mb-6 p-4 bg-gradient-to-r from-blue-50 to-green-50 border border-primary/20 rounded-lg">
@@ -846,7 +858,7 @@ function TimesheetDetailDialog({
           <div className="flex gap-2">
             <Button 
               onClick={() => onConvertToSalesOrder(timesheet)}
-              disabled={convertingToSalesOrder === timesheet.id || timesheet.status !== "to_send"}
+              disabled={convertingToSalesOrder === timesheet.id || timesheet.status !== "approved"}
               className="bg-primary hover:bg-primary/90 disabled:opacity-50"
               data-testid="button-convert-sales-order"
             >

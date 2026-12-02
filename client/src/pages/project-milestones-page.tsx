@@ -1,5 +1,5 @@
 import { useState, useMemo } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueries, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTableLayout } from "@/lib/user-preferences";
 import Sidebar from "@/components/layout/sidebar";
 import Header from "@/components/layout/header";
@@ -20,6 +20,7 @@ import { ProjectMilestone, Project, Task } from "@shared/schema";
 import ProjectMilestoneForm from "@/components/forms/project-milestone-form";
 import { GanttChart } from "@/components/ui/gantt-chart";
 import { RelationshipLink } from "@/components/ui/relationship-link";
+import { buildGanttOverlay, planQueryKey, planUrl, type ProjectPlan } from "@/lib/project-plan";
 
 export default function ProjectMilestonesPage() {
   const [viewMode, setViewMode] = useState<"table" | "gantt">("table");
@@ -60,6 +61,28 @@ export default function ProjectMilestonesPage() {
     staleTime: 5 * 60 * 1000,
   });
 
+  // Piano dei progetti nel Gantt (voce 416): dipendenze tra task, task bloccati e baseline.
+  const ganttMilestones = filterProjectId ? milestones.filter(m => m.projectId === filterProjectId) : milestones;
+  const ganttProjectIds = useMemo(
+    () => Array.from(new Set(ganttMilestones.map(m => m.projectId).filter(Boolean))) as string[],
+    [ganttMilestones]
+  );
+  const planQueries = useQueries({
+    queries: ganttProjectIds.map(projectId => ({
+      queryKey: planQueryKey(projectId),
+      queryFn: async (): Promise<ProjectPlan> => (await apiRequest("GET", planUrl(projectId))).json(),
+      enabled: viewMode === "gantt",
+      staleTime: 60 * 1000,
+    })),
+  });
+  const loadedPlans = planQueries.map(q => q.data).filter((p): p is ProjectPlan => !!p);
+  const plansKey = planQueries.map(q => q.dataUpdatedAt).join(",");
+  const ganttPlan = useMemo(
+    () => (loadedPlans.length ? buildGanttOverlay(loadedPlans) : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [plansKey]
+  );
+
   const deleteMutation = useMutation({
     mutationFn: (id: string) => apiRequest("DELETE", `/api/project-milestones/${id}`),
     onSuccess: () => {
@@ -93,6 +116,7 @@ export default function ProjectMilestonesPage() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/project-milestones"] });
+      queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] === "/api/projects" && q.queryKey[2] === "plan" });
       toast({ title: "Aggiornato", description: "Milestone aggiornata con successo" });
     },
     onError: (error: any) => {
@@ -332,9 +356,10 @@ export default function ProjectMilestonesPage() {
           ) : (
             <div className="bg-background dark:bg-card rounded-lg shadow p-6">
               <GanttChart
-                milestones={filterProjectId ? milestones.filter(m => m.projectId === filterProjectId) : milestones}
+                milestones={ganttMilestones}
                 projects={projects || []}
                 tasks={tasks || []}
+                plan={ganttPlan}
                 onMilestoneClick={handleEdit}
                 onMilestoneUpdate={handleMilestoneUpdate}
               />

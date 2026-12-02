@@ -20,11 +20,24 @@ import { obligationAutomation, parseDueQuery, dueObligations, advanceAfterRun, t
 import { createServer, type Server } from "http";
 import { setupAuth } from "./auth";
 import { registerApiTokenRoutes } from "./api-token-routes";
+import { registerCustomerInvoiceRoutes } from "./customer-invoice-routes";
+import { customerInvoiceDbStore, salesOrderHasActiveInvoices, salesOrderItemIsInvoiced } from "./customer-invoice-store";
+import { manualOrderStatusError } from "./customer-invoices";
+import { registerTimeApprovalRoutes } from "./time-approval-routes";
+import { registerProjectFinancialsRoutes } from "./project-financials-routes";
+import { projectFinancialsDbStore } from "./project-financials-store";
+import { registerProjectPlanRoutes } from "./project-plan-routes";
+import { projectPlanDbStore } from "./project-plan-store";
+import { registerResourcePlanningRoutes } from "./resource-planning-routes";
+import { resourcePlanningDbStore } from "./resource-planning-store";
+import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore } from "./time-billing-store";
+import { checkEntryDelete, checkEntryUpdate, checkManualTimesheetStatus } from "./time-billing";
 import { registerOpenApiRoute } from "./openapi";
 import { storage } from "./storage";
 import { proposalDiscussionContext } from "./proposal-discussion-context";
 import { db } from "./db";
 import { sql, inArray, eq, and, or, desc, asc, isNull, aliasedTable, gte, lte } from "drizzle-orm";
+import { planTimesheetOrder, TimeEntriesAlreadyOrderedError } from "./timesheet-order";
 import { generateVPNAutomationScript, discoverVPNConnections, discoverAvailableVPNSoftware, testVPNConnection } from "./vpn-automation";
 import { z } from "zod";
 import { createInsertSchema } from "drizzle-zod";
@@ -46,7 +59,7 @@ import {
   insertCustomEntitySchema, insertCustomFieldSchema, insertEntityCustomValueSchema,
   insertTestExecutionSchema,
   type EmailConfig,
-  projects, tasks, partners, contacts, projectContacts, notifications, workflows, messages, deals, calendarEvents, salesOrders, rateAgreements, quotes, quoteItems,
+  projects, tasks, partners, contacts, projectContacts, notifications, workflows, messages, deals, calendarEvents, salesOrders, salesOrderItems, rateAgreements, quotes, quoteItems,
   humanResources, sapSystems, systemCredentials, timesheets, comments, proposals, projectShares,
   projectAssignments, projectMilestones, purchaseOrders, vendorInvoices, users, organizations,
   customEntities, customFields, sapTransportRequests, timeEntries, aiAbapPatterns, aiTaskExecutions, taskAgentRuns,
@@ -471,56 +484,6 @@ function parseChatContent(content: string, platform: string): {
   };
 }
 
-function generatePeriods(start: Date, end: Date, granularity: "day" | "week" | "month"): Array<{ start: Date; end: Date; label: string }> {
-  const periods: Array<{ start: Date; end: Date; label: string }> = [];
-  const current = new Date(start);
-  const months = ["Gen", "Feb", "Mar", "Apr", "Mag", "Giu", "Lug", "Ago", "Set", "Ott", "Nov", "Dic"];
-
-  while (current < end) {
-    let periodEnd: Date;
-    let label: string;
-
-    if (granularity === "day") {
-      periodEnd = new Date(current);
-      periodEnd.setDate(periodEnd.getDate() + 1);
-      label = `${current.getDate()} ${months[current.getMonth()]}`;
-    } else if (granularity === "week") {
-      periodEnd = new Date(current);
-      periodEnd.setDate(periodEnd.getDate() + 7);
-      label = `${current.getDate()} ${months[current.getMonth()]}`;
-    } else {
-      periodEnd = new Date(current.getFullYear(), current.getMonth() + 1, 1);
-      label = `${months[current.getMonth()]} ${current.getFullYear()}`;
-    }
-
-    if (periodEnd > end) periodEnd = new Date(end);
-    periods.push({ start: new Date(current), end: periodEnd, label });
-    current.setTime(periodEnd.getTime());
-  }
-  return periods;
-}
-
-function countWorkingDays(start: Date, end: Date): number {
-  let count = 0;
-  const current = new Date(start);
-  while (current < end) {
-    const day = current.getDay();
-    if (day !== 0 && day !== 6) count++;
-    current.setDate(current.getDate() + 1);
-  }
-  return count;
-}
-
-function getEffectiveDailyHours(availability: Array<{ weeklyHours: number; effectiveFrom: Date | string; effectiveTo: Date | string | null }>, date: Date): number {
-  const applicable = availability.find(a => {
-    const from = new Date(a.effectiveFrom);
-    const to = a.effectiveTo ? new Date(a.effectiveTo) : null;
-    return date >= from && (!to || date <= to);
-  });
-  const weeklyHours = applicable ? applicable.weeklyHours : 40;
-  return weeklyHours / 5;
-}
-
 export function registerRoutes(app: Express): Server {
   setupAuth(app);
 
@@ -603,6 +566,37 @@ export function registerRoutes(app: Express): Server {
 
   // Token API personali (gestione dall'account, solo con la sessione)
   registerApiTokenRoutes(app, storage);
+
+  // Fatture attive e incassi (voce 412): lettura e bozze anche da token, emissione solo dall'utente con conferma.
+  registerCustomerInvoiceRoutes(app, customerInvoiceDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
+
+  // Approvazione delle ore e tasso di fatturabilità (voce 413). Registrate prima di /api/time-entries/:id.
+  registerTimeApprovalRoutes(app, timeApprovalDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
+
+  // Assenze, festività, allocazioni previsionali e resource planner di squadra (voce 415).
+  registerResourcePlanningRoutes(app, resourcePlanningDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+    resolvePlannerOrganizationIds: (req) => getOrganizationIdsForFilter(req),
+  });
+
+  // Marginalità di progetto (voce 414), in sola lettura e aperta ai token. Registrate prima di /api/projects/:id.
+  registerProjectFinancialsRoutes(app, projectFinancialsDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
+
+  // Dipendenze tra task e baseline del piano (voce 416), nel perimetro dell'organizzazione della richiesta.
+  registerProjectPlanRoutes(app, projectPlanDbStore, {
+    isOrganizationMember: async (userId, organizationId) =>
+      (await storage.getUserOrganizations(userId)).some((org) => org.id === organizationId),
+  });
 
   // Contratto OpenAPI delle route aperte ai token (calcolato alla prima richiesta, a route tutte registrate)
   registerOpenApiRoute(app);
@@ -4211,6 +4205,8 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
         endTime: req.body.endTime ? new Date(req.body.endTime) : undefined,
         description: req.body.description || undefined,
         isRunning: req.body.isRunning === true,
+        // Voce 413: fatturabile se indicato, altrimenti come il task o il progetto (interni e garanzia → no).
+        isBillable: typeof req.body.isBillable === "boolean" ? req.body.isBillable : await defaultBillableForTask(task),
         userId: req.user!.id
       });
 
@@ -4218,11 +4214,22 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
       if (entryData.isRunning) {
         const allRunning = await storage.getAllRunningTimeEntries(req.user!.id);
         for (const running of allRunning) {
-          await storage.stopTimeEntry(running.id, req.user!.id);
+          const stopped = await storage.stopTimeEntry(running.id, req.user!.id);
+          if (stopped) await freezeIfNeeded(running, stopped);
         }
       }
 
-      const entry = await storage.createTimeEntry(entryData);
+      // Un'ora creata già chiusa ha la sua durata: serve all'ordine e al congelamento della tariffa.
+      const closedMinutes = !entryData.isRunning && entryData.endTime
+        ? Math.round((entryData.endTime.getTime() - entryData.startTime.getTime()) / 60000)
+        : null;
+      if (closedMinutes !== null && closedMinutes < 0) {
+        return res.status(400).json({ error: "La fine dell'ora precede l'inizio" });
+      }
+      const created = await storage.createTimeEntry(
+        closedMinutes !== null ? ({ ...entryData, duration: closedMinutes } as typeof entryData) : entryData,
+      );
+      const entry = await freezeIfNeeded(undefined, created);
       res.status(201).json(entry);
     } catch (error) {
       console.error("Time entry creation error:", error);
@@ -4233,9 +4240,34 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
   app.put("/api/time-entries/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      const entry = await storage.updateTimeEntry(req.params.id, req.body, req.user!.id);
-      if (!entry) return res.sendStatus(404);
-      res.json(entry);
+      // Il collegamento alla riga d'ordine lo imposta solo la conversione in ordine; approvazione e tariffe
+      // congelate solo il server (voce 413).
+      const {
+        salesOrderItemId: _salesOrderItemId,
+        approvalStatus: _approvalStatus,
+        approvedAt: _approvedAt,
+        billRate: _billRate,
+        billRateCurrency: _billRateCurrency,
+        rateAgreementId: _rateAgreementId,
+        ratePartnerId: _ratePartnerId,
+        costRate: _costRate,
+        ratesFrozenAt: _ratesFrozenAt,
+        userId: _userId,
+        organizationId: _organizationId,
+        id: _id,
+        ...update
+      } = req.body ?? {};
+      if ("isBillable" in update && typeof update.isBillable !== "boolean") {
+        return res.status(400).json({ error: "isBillable deve essere true o false" });
+      }
+      const existing = await storage.getTimeEntry(req.params.id, req.user!.id);
+      if (!existing) return res.sendStatus(404);
+      // Ore approvate o già ordinate: durata, task, data e fatturabilità non cambiano (409).
+      const lock = checkEntryUpdate(existing, update);
+      if (!lock.ok) return res.status(lock.status).json(lock.body);
+      const updated = await storage.updateTimeEntry(req.params.id, update, req.user!.id);
+      if (!updated) return res.sendStatus(404);
+      res.json(await freezeIfNeeded(existing, updated));
     } catch (error) {
       res.status(400).json({ error: "Invalid time entry data" });
     }
@@ -4243,13 +4275,21 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
 
   app.post("/api/time-entries/:id/stop", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const before = await storage.getTimeEntry(req.params.id, req.user!.id);
+    if (!before) return res.sendStatus(404);
+    if (!before.isRunning) return res.json(before);
     const entry = await storage.stopTimeEntry(req.params.id, req.user!.id);
     if (!entry) return res.sendStatus(404);
-    res.json(entry);
+    // Chiusura dell'ora: si congelano tariffa e costo validi quel giorno (voce 413).
+    res.json(await freezeIfNeeded(before, entry));
   });
 
   app.delete("/api/time-entries/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const existing = await storage.getTimeEntry(req.params.id, req.user!.id);
+    if (!existing) return res.sendStatus(404);
+    const lock = checkEntryDelete(existing);
+    if (!lock.ok) return res.status(lock.status).json(lock.body);
     const deleted = await storage.deleteTimeEntry(req.params.id, req.user!.id);
     if (!deleted) return res.sendStatus(404);
     res.sendStatus(204);
@@ -4331,8 +4371,26 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
   app.put("/api/timesheets/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      const timesheet = await storage.updateTimesheet(req.params.id, req.body, req.user!.id);
+      // Voce 413: l'approvazione del cliente si registra solo da /:id/approve (e si toglie da /:id/reopen).
+      const {
+        approvedAt: _approvedAt,
+        approvedByName: _approvedByName,
+        approvedByUserId: _approvedByUserId,
+        approvalNote: _approvalNote,
+        userId: _userId,
+        id: _id,
+        ...update
+      } = req.body ?? {};
+      const current = await storage.getTimesheet(req.params.id, req.user!.id);
+      if (!current) return res.sendStatus(404);
+      const statusCheck = checkManualTimesheetStatus(current.status, update.status);
+      if (!statusCheck.ok) return res.status(statusCheck.status).json(statusCheck.body);
+      const timesheet = await storage.updateTimesheet(req.params.id, update, req.user!.id);
       if (!timesheet) return res.sendStatus(404);
+      // Timesheet inviato al cliente: le sue ore passano in approvazione.
+      if (update.status === "sent" && current.status !== "sent") {
+        await submitTimesheetEntries(req.user!.id, timesheet.timeEntryIds ?? []);
+      }
       res.json(timesheet);
     } catch (error) {
       res.status(400).json({ error: "Invalid timesheet data" });
@@ -7482,6 +7540,15 @@ PROCESSO: <testo con punti numerati>`,
   app.put("/api/sales-orders/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
+      // Fatturato e pagato derivano dalle fatture attive (voce 412): non si impostano a mano.
+      const current = await storage.getSalesOrder(req.params.id, req.user!.id);
+      if (!current) return res.sendStatus(404);
+      const statusError = manualOrderStatusError(
+        current.status,
+        req.body?.status,
+        await salesOrderHasActiveInvoices(current.organizationId, current.id),
+      );
+      if (statusError) return res.status(409).json({ error: statusError });
       const order = await storage.updateSalesOrder(req.params.id, req.body, req.user!.id);
       if (!order) return res.sendStatus(404);
       res.json(order);
@@ -7492,6 +7559,11 @@ PROCESSO: <testo con punti numerati>`,
 
   app.delete("/api/sales-orders/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const current = await storage.getSalesOrder(req.params.id, req.user!.id);
+    if (!current) return res.sendStatus(404);
+    if (await salesOrderHasActiveInvoices(current.organizationId, current.id)) {
+      return res.status(409).json({ error: "L'ordine ha fatture emesse: annullale prima di eliminarlo" });
+    }
     const deleted = await storage.deleteSalesOrder(req.params.id, req.user!.id);
     if (!deleted) return res.sendStatus(404);
     res.sendStatus(204);
@@ -7546,6 +7618,9 @@ PROCESSO: <testo con punti numerati>`,
       // Verify sales order ownership first
       const order = await storage.getSalesOrder(req.params.salesOrderId, req.user!.id);
       if (!order) return res.sendStatus(404);
+      if (await salesOrderItemIsInvoiced(req.params.itemId)) {
+        return res.status(409).json({ error: "La riga è in una fattura: elimina o annulla prima la fattura" });
+      }
 
       const deleted = await storage.deleteSalesOrderItem(req.params.itemId, req.user!.id);
       if (!deleted) return res.sendStatus(404);
@@ -7555,75 +7630,67 @@ PROCESSO: <testo con punti numerati>`,
     }
   });
 
-  // Convert timesheet entries to sales order
+  // Ordine di vendita dalle ore (voce 411): tariffa dall'accordo tariffario valido per ogni ora, righe per progetto,
+  // tipo di lavoro e accordo, IVA del partner o dell'organizzazione, nessuna ora in due ordini.
+  // 400 input non valido, 404 partner o ore fuori perimetro, 409 ore già ordinate, 422 tariffa non risolvibile.
+  // Un eventuale hourlyRate nel corpo è ignorato: il prezzo viene solo dagli accordi.
   app.post("/api/sales-orders/from-timesheet", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    const organizationId = getOptionalOrganizationId(req);
+    if (!organizationId) return sendOrganizationRequired(res);
+    const userId = req.user!.id;
     try {
-      const { timeEntryIds, partnerId, description, hourlyRate } = req.body;
-      
-      if (!timeEntryIds || !Array.isArray(timeEntryIds) || timeEntryIds.length === 0) {
-        return res.status(400).json({ error: "No time entries provided" });
-      }
-      
-      if (!partnerId) {
-        return res.status(400).json({ error: "Partner ID is required" });
-      }
-
-      // Get time entries and calculate totals
-      const timeEntries = await Promise.all(
-        timeEntryIds.map((id: string) => storage.getTimeEntry(id, req.user!.id))
-      );
-      
-      const validEntries = timeEntries.filter(entry => entry !== undefined);
-      if (validEntries.length === 0) {
-        return res.status(400).json({ error: "No valid time entries found" });
-      }
-
-      // Calculate total hours and amount
-      const totalMinutes = validEntries.reduce((sum, entry) => sum + (entry.duration || 0), 0);
-      const totalHours = Number((totalMinutes / 60).toFixed(2));
-      const rate = parseFloat(hourlyRate) || 50; // Default rate
-      const subtotal = Number((totalHours * rate).toFixed(2));
-      const taxes = Number((subtotal * 0.22).toFixed(2)); // 22% VAT
-      const total = Number((subtotal + taxes).toFixed(2));
-
-      const organizationId = getOrganizationId(req);
-      
-      // Create sales order
-      const salesOrder = await storage.createSalesOrder({
-        userId: req.user!.id,
-        organizationId,
-        partnerId,
-        description: description || "Time tracking services",
-        subtotal: subtotal.toString(),
-        taxes: taxes.toString(),
-        total: total.toString(),
-        currency: "EUR",
-        issueDate: new Date(),
-        dueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days from now
-        status: "draft",
-        isBillable: true,
+      const result = await planTimesheetOrder(req.body ?? {}, {
+        getPartner: async (partnerId) => {
+          const partner = await storage.getPartner(partnerId, userId, organizationId);
+          return partner ? { id: partner.id, vatRate: partner.vatRate ?? null } : undefined;
+        },
+        getOrganizationVatRate: async () => (await storage.getOrganization(organizationId))?.defaultVatRate,
+        getTimeEntries: (ids) => db.select().from(timeEntries).where(and(
+          inArray(timeEntries.id, ids),
+          eq(timeEntries.userId, userId),
+          eq(timeEntries.organizationId, organizationId),
+        )),
+        getTasks: (ids) => db.select({ id: tasks.id, title: tasks.title, projectId: tasks.projectId, taskType: tasks.taskType })
+          .from(tasks).where(inArray(tasks.id, ids)),
+        getProjects: (ids) => db.select({ id: projects.id, name: projects.name })
+          .from(projects).where(inArray(projects.id, ids)),
+        getHumanResourceId: async (entryUserId) => {
+          const [resource] = await db.select({ id: humanResources.id }).from(humanResources).where(and(
+            eq(humanResources.linkedUserId, entryUserId),
+            eq(humanResources.organizationId, organizationId),
+          )).limit(1);
+          return resource?.id;
+        },
+        getRateAgreements: () => storage.getRateAgreements(userId),
+        findOrderedInItems: async (ids) => {
+          const rows = await db
+            .select({ salesOrderItemId: salesOrderItems.id, salesOrderId: salesOrderItems.salesOrderId, timeEntryIds: salesOrderItems.timeEntryIds })
+            .from(salesOrderItems)
+            .innerJoin(salesOrders, eq(salesOrders.id, salesOrderItems.salesOrderId))
+            .where(and(
+              eq(salesOrders.userId, userId),
+              sql`${salesOrderItems.timeEntryIds} && ARRAY[${sql.join(ids.map((id) => sql`${id}`), sql`, `)}]::text[]`,
+            ));
+          const wanted = new Set(ids);
+          return rows.flatMap((row) => (row.timeEntryIds ?? [])
+            .filter((id) => wanted.has(id))
+            .map((timeEntryId) => ({ timeEntryId, salesOrderItemId: row.salesOrderItemId, salesOrderId: row.salesOrderId })));
+        },
       });
+      if (!result.ok) return res.status(result.status).json(result.body);
 
-      // Create sales order item
-      await storage.createSalesOrderItem({
-        salesOrderId: salesOrder.id,
-        lineNumber: 1,
-        itemType: "service",
-        description: `Time tracking - ${totalHours}h @ €${rate}/h`,
-        quantity: totalHours.toString(),
-        unitOfMeasure: "ore",
-        unitPrice: rate.toString(),
-        discountPercent: "0",
-        lineTotal: subtotal.toString(),
-        workDate: new Date(validEntries[0].startTime),
-        timeEntryIds: timeEntryIds
-      });
-
-      res.status(201).json(salesOrder);
+      const { order, items } = await storage.createSalesOrderFromTimesheet(result.plan, { userId, organizationId });
+      res.status(201).json({ ...order, items, vatRate: result.plan.vatRate });
     } catch (error) {
+      if (error instanceof TimeEntriesAlreadyOrderedError) {
+        return res.status(409).json({
+          error: "Alcune ore sono già in un ordine",
+          alreadyOrdered: error.timeEntryIds.map((timeEntryId) => ({ timeEntryId, salesOrderItemId: null, salesOrderId: null })),
+        });
+      }
       console.error("Sales order conversion error:", error);
-      res.status(500).json({ error: "Failed to convert timesheet to sales order" });
+      res.status(500).json({ error: "Impossibile creare l'ordine dalle ore" });
     }
   });
 
@@ -7670,6 +7737,9 @@ PROCESSO: <testo con punti numerati>`,
 
   app.delete("/api/sales-order-items/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
+    if (await salesOrderItemIsInvoiced(req.params.id)) {
+      return res.status(409).json({ error: "La riga è in una fattura: elimina o annulla prima la fattura" });
+    }
     const deleted = await storage.deleteSalesOrderItem(req.params.id, req.user!.id);
     if (!deleted) return res.sendStatus(404);
     res.sendStatus(204);
@@ -8033,18 +8103,15 @@ PROCESSO: <testo con punti numerati>`,
   app.get("/api/resource-planner/activity-tree", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
-      const userOrgs = await storage.getUserOrganizations(req.user!.id);
-      const allUserOrgIds = userOrgs.map(o => o.id);
+      // Vista di squadra (voce 415): progetti e task delle organizzazioni del planner, non solo quelli dell'utente.
+      const allUserOrgIds = await getOrganizationIdsForFilter(req);
 
       const allProjects = await db.select({
         id: projects.id,
         name: projects.name,
         status: projects.status,
       }).from(projects)
-        .where(and(
-          eq(projects.userId, req.user!.id),
-          inArray(projects.organizationId, allUserOrgIds)
-        ));
+        .where(inArray(projects.organizationId, allUserOrgIds));
 
       const allTasks = await db.select({
         id: tasks.id,
@@ -8056,10 +8123,7 @@ PROCESSO: <testo con punti numerati>`,
         estimatedEffort: tasks.estimatedEffort,
         remainingEffort: tasks.remainingEffort,
       }).from(tasks)
-        .where(and(
-          eq(tasks.userId, req.user!.id),
-          inArray(tasks.organizationId, allUserOrgIds)
-        ));
+        .where(inArray(tasks.organizationId, allUserOrgIds));
 
       const allRequiredSkills = await db.select().from(taskRequiredSkills)
         .where(inArray(taskRequiredSkills.organizationId, allUserOrgIds));
@@ -8102,152 +8166,6 @@ PROCESSO: <testo con punti numerati>`,
     } catch (error) {
       console.error("Activity tree error:", error);
       res.status(500).json({ error: "Failed to fetch activity tree" });
-    }
-  });
-
-  // Resource Planner - Data Aggregation Endpoint
-  app.get("/api/resource-planner", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    try {
-      const organizationIds = await getOrganizationIdsForFilter(req);
-      const { startDate, endDate, granularity = "week" } = req.query;
-
-      if (!startDate || !endDate) {
-        return res.status(400).json({ error: "startDate and endDate are required" });
-      }
-
-      const start = new Date(startDate as string);
-      const end = new Date(endDate as string);
-      const gran = granularity as "day" | "week" | "month";
-
-      const allResources = await db.select().from(humanResources)
-        .where(and(
-          eq(humanResources.userId, req.user!.id),
-          eq(humanResources.isActive, true),
-          inArray(humanResources.organizationId, organizationIds)
-        ));
-
-      const allTasks = await db.select().from(tasks)
-        .where(and(
-          eq(tasks.userId, req.user!.id),
-          inArray(tasks.organizationId, organizationIds)
-        ));
-
-      const allSkills = await db.select().from(resourceSkills)
-        .where(inArray(resourceSkills.organizationId, organizationIds));
-
-      const allAvailability = await db.select().from(resourceAvailability)
-        .where(inArray(resourceAvailability.organizationId, organizationIds));
-
-      const periods = generatePeriods(start, end, gran);
-
-      const resourceData = allResources.map(resource => {
-        const resSkills = allSkills.filter(s => s.humanResourceId === resource.id);
-        const resAvail = allAvailability.filter(a => a.humanResourceId === resource.id);
-
-        const linkedUserId = resource.linkedUserId;
-        const assignedTasks = allTasks.filter(t => {
-          if (!t.assignedTo) return false;
-          if (t.assignedTo !== linkedUserId) return false;
-          if (t.status === "completed") return false;
-          return true;
-        });
-
-        const periodsData = periods.map(period => {
-          const workingDays = countWorkingDays(period.start, period.end);
-          const dailyHours = getEffectiveDailyHours(resAvail, period.start);
-          const capacity = workingDays * dailyHours;
-
-          const periodTasks = assignedTasks.filter(t => {
-            const taskStart = t.startDate ? new Date(t.startDate) : null;
-            const taskEnd = t.dueDate ? new Date(t.dueDate) : null;
-            if (taskStart && taskEnd) {
-              return taskStart <= period.end && taskEnd >= period.start;
-            }
-            if (taskStart && !taskEnd) {
-              return taskStart <= period.end;
-            }
-            if (!taskStart && taskEnd) {
-              return taskEnd >= period.start;
-            }
-            return true;
-          });
-
-          let demand = 0;
-          periodTasks.forEach(t => {
-            const remaining = t.effectiveRemainingHours ??
-              (t.remainingEffort ?? ((t.estimatedEffort || 0) * (1 - (t.completionPercentage || 0) / 100)));
-            const taskStart = t.startDate ? new Date(t.startDate) : period.start;
-            const taskEnd = t.dueDate ? new Date(t.dueDate) : period.end;
-            const taskTotalDays = countWorkingDays(taskStart, taskEnd) || 1;
-            const overlapStart = new Date(Math.max(taskStart.getTime(), period.start.getTime()));
-            const overlapEnd = new Date(Math.min(taskEnd.getTime(), period.end.getTime()));
-            const overlapDays = countWorkingDays(overlapStart, overlapEnd);
-            const fraction = overlapDays / taskTotalDays;
-            demand += remaining * fraction;
-          });
-
-          const utilization = capacity > 0 ? (demand / capacity) * 100 : 0;
-          let status: "unavailable" | "under" | "balanced" | "over" = "unavailable";
-          if (capacity > 0) {
-            if (utilization > 100) status = "over";
-            else if (utilization >= 70) status = "balanced";
-            else status = "under";
-          }
-
-          return {
-            start: period.start.toISOString(),
-            end: period.end.toISOString(),
-            label: period.label,
-            capacity: Math.round(capacity * 10) / 10,
-            demand: Math.round(demand * 10) / 10,
-            utilization: Math.round(utilization),
-            status,
-            tasks: periodTasks.map(t => ({
-              id: t.id,
-              title: t.title,
-              projectId: t.projectId,
-              remaining: t.effectiveRemainingHours ?? (t.remainingEffort ?? ((t.estimatedEffort || 0) * (1 - (t.completionPercentage || 0) / 100))),
-              status: t.status,
-              priority: t.priority,
-            })),
-          };
-        });
-
-        return {
-          id: resource.id,
-          name: resource.name,
-          role: resource.role,
-          skillLevel: resource.skillLevel,
-          department: resource.department,
-          skills: resSkills.map(s => ({
-            id: s.id,
-            name: s.skillName,
-            level: s.proficiencyLevel,
-            isPrimary: s.isPrimary,
-          })),
-          periods: periodsData,
-        };
-      });
-
-      const summaryPeriods = periods.map((period, idx) => {
-        const totalCapacity = resourceData.reduce((sum, r) => sum + r.periods[idx].capacity, 0);
-        const totalDemand = resourceData.reduce((sum, r) => sum + r.periods[idx].demand, 0);
-        return {
-          label: period.label,
-          start: period.start.toISOString(),
-          end: period.end.toISOString(),
-          totalCapacity: Math.round(totalCapacity * 10) / 10,
-          totalDemand: Math.round(totalDemand * 10) / 10,
-          avgUtilization: totalCapacity > 0 ? Math.round((totalDemand / totalCapacity) * 100) : 0,
-          resourceCount: resourceData.length,
-        };
-      });
-
-      res.json({ resources: resourceData, summary: summaryPeriods, periods: periods.map(p => p.label) });
-    } catch (error) {
-      console.error("Error in resource planner:", error);
-      res.status(500).json({ error: "Failed to compute resource planner data" });
     }
   });
 

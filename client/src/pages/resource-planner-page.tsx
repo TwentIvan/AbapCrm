@@ -25,6 +25,18 @@ import {
 import { format, addDays, addWeeks, addMonths, startOfWeek, startOfMonth } from "date-fns";
 import { it } from "date-fns/locale";
 import type { SkillCatalog } from "@shared/schema";
+import { PlanningManagerDialog, type PlanningTab } from "@/components/resource-planner/planning-manager";
+import {
+  ALLOCATION_STATUS_LABELS,
+  SCENARIO_LABELS,
+  TIME_OFF_LABELS,
+  UNPLANNED_REASON_LABELS,
+  formatDay,
+  type AllocationStatus,
+  type PlannerScenario,
+  type TimeOffType,
+  type UnplannedReason,
+} from "@/lib/resource-planning";
 
 type Granularity = "day" | "week" | "month";
 
@@ -33,8 +45,29 @@ interface PeriodTask {
   title: string;
   projectId: string | null;
   remaining: number;
+  /** Ore del task che cadono nel periodo (voce 415). */
+  hours?: number;
   status: string;
   priority: string;
+}
+
+interface PeriodAllocation {
+  id: string;
+  label: string;
+  projectId: string | null;
+  dealId: string | null;
+  status: AllocationStatus;
+  tentative: boolean;
+  weight: number;
+  hours: number;
+}
+
+interface PeriodTimeOff {
+  id: string;
+  type: TimeOffType;
+  startDate: string;
+  endDate: string;
+  hoursPerDay: number | null;
 }
 
 interface ResourcePeriod {
@@ -46,6 +79,25 @@ interface ResourcePeriod {
   utilization: number;
   status: "unavailable" | "under" | "balanced" | "over";
   tasks: PeriodTask[];
+  baseCapacity?: number;
+  holidayHours?: number;
+  timeOffHours?: number;
+  taskDemand?: number;
+  allocationDemand?: number;
+  tentativeDemand?: number;
+  free?: number;
+  allocations?: PeriodAllocation[];
+  timeOff?: PeriodTimeOff[];
+}
+
+interface UnplannedTask {
+  id: string;
+  title: string;
+  projectId: string | null;
+  remaining: number;
+  status: string;
+  priority: string;
+  reason: UnplannedReason;
 }
 
 interface ResourceSkillData {
@@ -63,6 +115,24 @@ interface ResourceData {
   department: string | null;
   skills: ResourceSkillData[];
   periods: ResourcePeriod[];
+  unplanned?: { hours: number; tasks: UnplannedTask[] };
+}
+
+interface RolePeriod {
+  label: string;
+  capacity: number;
+  resourceDemand: number;
+  roleDemand: number;
+  demand: number;
+  free: number;
+  utilization: number;
+  status: "unavailable" | "under" | "balanced" | "over";
+}
+
+interface RoleDemand {
+  role: string;
+  resourceCount: number;
+  periods: RolePeriod[];
 }
 
 interface SummaryPeriod {
@@ -73,12 +143,19 @@ interface SummaryPeriod {
   totalDemand: number;
   avgUtilization: number;
   resourceCount: number;
+  totalTimeOff?: number;
+  tentativeDemand?: number;
+  roleDemand?: number;
+  overloadedCount?: number;
 }
 
 interface PlannerResponse {
   resources: ResourceData[];
   summary: SummaryPeriod[];
   periods: string[];
+  roles?: RoleDemand[];
+  unplanned?: { hours: number; taskCount: number };
+  scenario?: PlannerScenario;
 }
 
 interface RequiredSkillInfo {
@@ -173,9 +250,20 @@ function StatusCell({ period, onClick }: { period: ResourcePeriod; onClick: () =
       data-testid={`cell-${period.status}`}
     >
       <div className="font-semibold text-[11px]">{period.demand}h/{period.capacity}h</div>
-      <div className="text-[10px] opacity-80">{period.utilization}%</div>
-      {period.tasks.length > 0 && (
-        <div className="text-[9px] mt-0.5 opacity-60">{period.tasks.length} task</div>
+      <div className="text-[10px] opacity-80">{period.status === "over" && period.capacity === 0 ? "assente" : `${period.utilization}%`}</div>
+      {(period.tasks.length > 0 || (period.allocations?.length ?? 0) > 0) && (
+        <div className="text-[9px] mt-0.5 opacity-60">
+          {period.tasks.length > 0 && `${period.tasks.length} task`}
+          {period.tasks.length > 0 && (period.allocations?.length ?? 0) > 0 && " · "}
+          {(period.allocations?.length ?? 0) > 0 && `${period.allocations!.length} pren.`}
+        </div>
+      )}
+      {((period.timeOffHours ?? 0) > 0 || (period.tentativeDemand ?? 0) > 0) && (
+        <div className="text-[9px] opacity-70">
+          {(period.timeOffHours ?? 0) > 0 && `−${period.timeOffHours}h ass.`}
+          {(period.timeOffHours ?? 0) > 0 && (period.tentativeDemand ?? 0) > 0 && " · "}
+          {(period.tentativeDemand ?? 0) > 0 && `${period.tentativeDemand}h prev.`}
+        </div>
       )}
     </button>
   );
@@ -807,11 +895,14 @@ function ActivitySidebar({
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [activitySearch, setActivitySearch] = useState("");
+  const { currentOrganizationId } = useOrganization();
 
   const { data: treeData, isLoading } = useQuery<ActivityTreeResponse>({
-    queryKey: ["/api/resource-planner/activity-tree"],
+    queryKey: ["/api/resource-planner/activity-tree", currentOrganizationId],
     queryFn: async () => {
-      const res = await fetch("/api/resource-planner/activity-tree", { credentials: "include" });
+      const headers: Record<string, string> = {};
+      if (currentOrganizationId) headers["X-Organization-Id"] = currentOrganizationId;
+      const res = await fetch("/api/resource-planner/activity-tree", { credentials: "include", headers });
       if (!res.ok) throw new Error("Failed to fetch activity tree");
       return res.json();
     },
@@ -999,6 +1090,9 @@ function ActivitySidebar({
 export default function ResourcePlannerPage() {
   const { currentOrganizationId } = useOrganization();
   const [granularity, setGranularity] = useState<Granularity>("week");
+  const [scenario, setScenario] = useState<PlannerScenario>("weighted");
+  const [planningOpen, setPlanningOpen] = useState(false);
+  const [planningTab, setPlanningTab] = useState<PlanningTab>("time-off");
   const [dateRange, setDateRange] = useState(() => getDefaultRange("week"));
   const [roleFilter, setRoleFilter] = useState<string>("all");
   const [skillFilter, setSkillFilter] = useState<string>("");
@@ -1042,11 +1136,11 @@ export default function ResourcePlannerPage() {
   const endStr = format(dateRange.end, "yyyy-MM-dd");
 
   const { data, isLoading } = useQuery<PlannerResponse>({
-    queryKey: ["/api/resource-planner", startStr, endStr, granularity, currentOrganizationId],
+    queryKey: ["/api/resource-planner", startStr, endStr, granularity, scenario, currentOrganizationId],
     queryFn: async () => {
       const headers: Record<string, string> = {};
       if (currentOrganizationId) headers["X-Organization-Id"] = currentOrganizationId;
-      const res = await fetch(`/api/resource-planner?startDate=${startStr}&endDate=${endStr}&granularity=${granularity}`, {
+      const res = await fetch(`/api/resource-planner?startDate=${startStr}&endDate=${endStr}&granularity=${granularity}&scenario=${scenario}`, {
         credentials: "include",
         headers,
       });
@@ -1057,9 +1151,11 @@ export default function ResourcePlannerPage() {
   });
 
   const { data: treeData } = useQuery<ActivityTreeResponse>({
-    queryKey: ["/api/resource-planner/activity-tree"],
+    queryKey: ["/api/resource-planner/activity-tree", currentOrganizationId],
     queryFn: async () => {
-      const res = await fetch("/api/resource-planner/activity-tree", { credentials: "include" });
+      const headers: Record<string, string> = {};
+      if (currentOrganizationId) headers["X-Organization-Id"] = currentOrganizationId;
+      const res = await fetch("/api/resource-planner/activity-tree", { credentials: "include", headers });
       if (!res.ok) throw new Error("Failed");
       return res.json();
     },
@@ -1224,11 +1320,18 @@ export default function ResourcePlannerPage() {
             </>
           )}
           <div className="flex-1 overflow-auto p-4 space-y-4">
-            <div className="grid grid-cols-4 gap-3">
+            <div className="grid grid-cols-5 gap-3">
               <KPICard title="Risorse Attive" value={kpis.totalResources} subtitle="nel periodo selezionato" icon={Users} color="bg-primary/10 text-primary" />
               <KPICard title="Utilizzo Medio" value={`${kpis.avgUtilization}%`} subtitle="capacità impegnata" icon={TrendingUp} color="bg-emerald-100 dark:bg-emerald-900 text-emerald-600 dark:text-emerald-400" />
               <KPICard title="Sovra-allocazioni" value={kpis.overCount} subtitle="celle in criticità" icon={AlertTriangle} color="bg-destructive/10 text-destructive dark:text-destructive" />
               <KPICard title="Sotto-allocazioni" value={kpis.underCount} subtitle="capacità disponibile" icon={Clock} color="bg-warning/10 text-warning" />
+              <KPICard
+                title="Non pianificato"
+                value={`${data?.unplanned?.hours ?? 0}h`}
+                subtitle={`${data?.unplanned?.taskCount ?? 0} task senza date`}
+                icon={ListTodo}
+                color="bg-muted text-muted-foreground"
+              />
             </div>
 
             <MatchPanel
@@ -1256,6 +1359,40 @@ export default function ResourcePlannerPage() {
                     </Button>
                   </div>
                   <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setPlanningTab("time-off");
+                        setPlanningOpen(true);
+                      }}
+                      className="text-xs"
+                      data-testid="open-planning-manager"
+                    >
+                      <Scale className="h-4 w-4 mr-1" /> Assenze e allocazioni
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setPlanningTab("earliest");
+                        setPlanningOpen(true);
+                      }}
+                      className="text-xs"
+                      data-testid="open-earliest-start"
+                    >
+                      <Target className="h-4 w-4 mr-1" /> Quando posso iniziare
+                    </Button>
+                    <Select value={scenario} onValueChange={(v) => setScenario(v as PlannerScenario)}>
+                      <SelectTrigger className="w-[210px]" data-testid="scenario-select">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {(Object.keys(SCENARIO_LABELS) as PlannerScenario[]).map(s => (
+                          <SelectItem key={s} value={s}>{SCENARIO_LABELS[s]}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
                     <Button
                       variant="outline"
                       size="sm"
@@ -1376,6 +1513,15 @@ export default function ResourcePlannerPage() {
                                         <div className="flex-1 min-w-0">
                                           <div className="font-medium text-sm truncate">{resource.name}</div>
                                           <div className="text-[11px] text-muted-foreground truncate">{resource.role} · {resource.skillLevel}</div>
+                                          {(resource.unplanned?.hours ?? 0) > 0 && (
+                                            <div
+                                              className="text-[10px] text-warning truncate"
+                                              title={resource.unplanned!.tasks.map(t => `${t.title} (${Math.round(t.remaining)}h, ${UNPLANNED_REASON_LABELS[t.reason]})`).join("\n")}
+                                              data-testid={`unplanned-${resource.id}`}
+                                            >
+                                              {resource.unplanned!.hours}h non pianificate
+                                            </div>
+                                          )}
                                         </div>
                                         {matchScore !== undefined && matchScore > 0 && (
                                           <MatchBadge matchPercent={matchScore} />
@@ -1401,6 +1547,29 @@ export default function ResourcePlannerPage() {
                             </tr>
                           );
                         })}
+                        {(data.roles ?? []).map(role => (
+                          <tr key={`role-${role.role}`} className="border-b bg-agent/5" data-testid={`role-row-${role.role}`}>
+                            <td className="sticky left-0 z-10 p-2 bg-background" style={{ width: `${resourceColWidth}px`, minWidth: `${resourceColWidth}px`, maxWidth: `${resourceColWidth}px` }}>
+                              <div className="font-medium text-sm truncate">Ruolo: {role.role}</div>
+                              <div className="text-[11px] text-muted-foreground truncate">
+                                {role.resourceCount} risorse · prenotazioni senza nome
+                              </div>
+                            </td>
+                            {role.periods.map((p, idx) => (
+                              <td key={idx} className="p-0.5">
+                                <div
+                                  className={`w-full min-h-[44px] p-1.5 text-xs rounded border text-center ${
+                                    p.status === "over" ? "bg-destructive/10 text-destructive border-destructive/30" : "bg-muted/40"
+                                  }`}
+                                  title={`Capacità del ruolo ${p.capacity}h · domanda delle risorse ${p.resourceDemand}h · prenotato sul ruolo ${p.roleDemand}h`}
+                                >
+                                  <div className="font-semibold text-[11px]">{p.demand}h/{p.capacity}h</div>
+                                  <div className="text-[10px] opacity-80">+{p.roleDemand}h ruolo</div>
+                                </div>
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
                         <tr className="bg-muted/50 border-t-2">
                           <td className="sticky left-0 bg-muted/50 z-10 p-2 border-r font-medium text-xs" style={{ width: `${resourceColWidth}px`, minWidth: `${resourceColWidth}px`, maxWidth: `${resourceColWidth}px` }}>
                             Totale
@@ -1415,6 +1584,9 @@ export default function ResourcePlannerPage() {
                               <td key={idx} className="p-1.5 text-center">
                                 <div className="text-[11px] font-semibold">{s.totalDemand}h/{s.totalCapacity}h</div>
                                 <div className={`text-[10px] font-bold ${statusColor}`}>{s.avgUtilization}%</div>
+                                {(s.overloadedCount ?? 0) > 0 && (
+                                  <div className="text-[9px] text-destructive">{s.overloadedCount} sovraccarich{s.overloadedCount === 1 ? "a" : "e"}</div>
+                                )}
                               </td>
                             );
                           })}
@@ -1462,15 +1634,54 @@ export default function ResourcePlannerPage() {
                 <div>Domanda: <span className="font-semibold">{selectedCell.period.demand}h</span></div>
                 <div>Utilizzo: <span className="font-semibold">{selectedCell.period.utilization}%</span></div>
                 <div>Task: <span className="font-semibold">{selectedCell.period.tasks.length}</span></div>
+                {(selectedCell.period.holidayHours ?? 0) > 0 && (
+                  <div>Festività: <span className="font-semibold">−{selectedCell.period.holidayHours}h</span></div>
+                )}
+                {(selectedCell.period.timeOffHours ?? 0) > 0 && (
+                  <div>Assenze: <span className="font-semibold">−{selectedCell.period.timeOffHours}h</span></div>
+                )}
+                {(selectedCell.period.allocationDemand ?? 0) > 0 && (
+                  <div>Prenotato: <span className="font-semibold">{selectedCell.period.allocationDemand}h</span></div>
+                )}
+                {(selectedCell.period.tentativeDemand ?? 0) > 0 && (
+                  <div>Di cui previsionale: <span className="font-semibold">{selectedCell.period.tentativeDemand}h</span></div>
+                )}
               </div>
+              {(selectedCell.period.timeOff?.length ?? 0) > 0 && (
+                <div className="border-t pt-2 space-y-1">
+                  <div className="text-xs font-medium text-muted-foreground">Assenze:</div>
+                  {selectedCell.period.timeOff!.map(t => (
+                    <div key={t.id} className="text-xs bg-muted/50 rounded px-2 py-1">
+                      {TIME_OFF_LABELS[t.type]} · {formatDay(t.startDate)}{t.endDate !== t.startDate && ` → ${formatDay(t.endDate)}`}
+                      {t.hoursPerDay != null && ` · ${t.hoursPerDay}h/giorno`}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(selectedCell.period.allocations?.length ?? 0) > 0 && (
+                <div className="border-t pt-2 space-y-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">Prenotazioni nel periodo:</div>
+                  {selectedCell.period.allocations!.map(a => (
+                    <div key={a.id} className="flex items-center justify-between text-xs bg-muted/50 rounded px-2 py-1">
+                      <span className="truncate flex-1 mr-2">
+                        {a.label}
+                        {a.weight < 1 && <span className="text-muted-foreground"> · {Math.round(a.weight * 100)}%</span>}
+                      </span>
+                      <Badge variant={a.tentative ? "outline" : "default"} className="text-[10px] shrink-0">
+                        {a.hours}h {a.tentative ? "prev." : ALLOCATION_STATUS_LABELS[a.status].toLowerCase()}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              )}
               {selectedCell.period.tasks.length > 0 && (
                 <div className="border-t pt-2 space-y-1.5">
                   <div className="text-xs font-medium text-muted-foreground">Attività nel periodo:</div>
                   {selectedCell.period.tasks.map(t => (
                     <div key={t.id} className="flex items-center justify-between text-xs bg-muted/50 rounded px-2 py-1">
                       <span className="truncate flex-1 mr-2">{t.title}</span>
-                      <Badge variant="outline" className="text-[10px] shrink-0">
-                        {Math.round(t.remaining)}h
+                      <Badge variant="outline" className="text-[10px] shrink-0" title={`Residuo totale ${Math.round(t.remaining)}h`}>
+                        {Math.round(t.hours ?? t.remaining)}h
                       </Badge>
                     </div>
                   ))}
@@ -1480,6 +1691,14 @@ export default function ResourcePlannerPage() {
           </PopoverContent>
         )}
       </Popover>
+
+      <PlanningManagerDialog
+        open={planningOpen}
+        onOpenChange={setPlanningOpen}
+        tab={planningTab}
+        onTabChange={setPlanningTab}
+        resources={(data?.resources ?? []).map(r => ({ id: r.id, name: r.name, role: r.role }))}
+      />
 
       <Sheet open={!!selectedResource} onOpenChange={(open) => !open && setSelectedResource(null)}>
         <SheetContent className="w-[400px] sm:w-[500px]">

@@ -35,6 +35,7 @@ export const organizations = pgTable("organizations", {
   logoUrl: text("logo_url"), // Organization logo URL
   partnerId: uuid("partner_id"), // Optional partner reference
   settings: jsonb("settings").$type<Record<string, any>>(), // Organization settings (e.g. aiDefaultModelKey)
+  defaultVatRate: decimal("default_vat_rate", { precision: 5, scale: 2 }).default("22.00").notNull(), // Aliquota IVA (%) degli ordini, salvo eccezione sul partner
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -153,6 +154,8 @@ export const projects = pgTable("projects", {
   progress: integer("progress").default(0).notNull(),
   estimatedEffort: integer("estimated_effort"), // in hours
   color: text("color").default("#3B82F6").notNull(), // Colore esadecimale per il progetto
+  // Ore fatturabili (voce 413): false per i progetti interni; le ore dei suoi task nascono non fatturabili.
+  isBillable: boolean("is_billable").default(true).notNull(),
   sourceMessageIds: text("source_message_ids").array().default([]), // IDs dei messaggi da cui è stato creato
   // Auto-rescheduling fields - updated automatically when task completion changes
   calculatedEndDate: timestamp("calculated_end_date"), // Predicted effective end date based on remaining work
@@ -191,6 +194,8 @@ export const tasks = pgTable("tasks", {
   status: taskStatusEnum("status").default("todo").notNull(),
   priority: taskPriorityEnum("priority").default("medium").notNull(),
   taskType: taskTypeEnum("task_type").default("other").notNull(), // Tipo di lavoro per accordi tariffari
+  // Ore fatturabili (voce 413): null = come il progetto; false per task interni o in garanzia.
+  isBillable: boolean("is_billable"),
   projectId: uuid("project_id").references(() => projects.id),
   milestoneId: uuid("milestone_id").references(() => projectMilestones.id), // Collegamento alla milestone
   parentTaskId: uuid("parent_task_id"), // Self-reference for task hierarchy
@@ -229,7 +234,9 @@ export const tasks = pgTable("tasks", {
 });
 
 export const recurrenceTypeEnum = pgEnum("recurrence_type", ["none", "daily", "weekly", "monthly", "yearly"]);
-export const timesheetStatusEnum = pgEnum("timesheet_status", ["draft", "to_send", "sent", "invoiced"]);
+export const timesheetStatusEnum = pgEnum("timesheet_status", ["draft", "to_send", "sent", "invoiced", "approved"]);
+// Approvazione delle ore (voce 413): bozza, inviata al cliente, approvata, rifiutata.
+export const timeApprovalStatusEnum = pgEnum("time_approval_status", ["draft", "submitted", "approved", "rejected"]);
 
 // Planning Windows - Multiple planning periods for a project with recurrence support
 export const planningWindows = pgTable("planning_windows", {
@@ -283,6 +290,7 @@ export const partners = pgTable("partners", {
   defaultCalendarId: uuid("default_calendar_id"), // Calendario predefinito per appuntamenti da questo partner (riferimento forward a calendars)
   fiscalCode: text("fiscal_code"), // Codice fiscale
   vatNumber: text("vat_number"), // Partita IVA
+  vatRate: decimal("vat_rate", { precision: 5, scale: 2 }), // Aliquota IVA (%) per questo partner; null = quella dell'organizzazione
   logoUrl: text("logo_url"), // URL del logo
   website: text("website"),
   domain: text("domain"), // Dominio estratto dal sito web, poi modificabile
@@ -489,9 +497,29 @@ export const timeEntries = pgTable("time_entries", {
   duration: integer("duration"), // in minutes
   description: text("description"),
   isRunning: boolean("is_running").default(false).notNull(),
+  // Riga d'ordine in cui l'ora è stata ordinata (POST /api/sales-orders/from-timesheet): un'ora già collegata
+  // non può finire in un altro ordine. Torna libera se la riga viene eliminata (FK ON DELETE SET NULL creata in
+  // server/db.ts: qui senza .references() perché sales_order_items è dichiarata più sotto e il riferimento in avanti
+  // renderebbe ciclici i tipi delle tabelle).
+  salesOrderItemId: uuid("sales_order_item_id"),
+  // Voce 413. Fatturabile: alla creazione dal task (o dal progetto), modificabile finché l'ora non è approvata.
+  isBillable: boolean("is_billable").default(true).notNull(),
+  approvalStatus: timeApprovalStatusEnum("approval_status").default("draft").notNull(),
+  approvedAt: timestamp("approved_at"),
+  // Tariffa e costo congelati alla chiusura dell'ora (accordo valido quel giorno per il cliente del progetto, costo
+  // orario della risorsa): i consuntivi non cambiano se l'accordo cambia dopo. Si ricalcolano solo se cambiano task
+  // o data dell'ora. rate_agreement_id con FK ON DELETE SET NULL in server/db.ts.
+  billRate: decimal("bill_rate", { precision: 10, scale: 2 }),
+  billRateCurrency: text("bill_rate_currency"),
+  rateAgreementId: uuid("rate_agreement_id"),
+  ratePartnerId: uuid("rate_partner_id"), // Cliente per cui la tariffa è stata risolta
+  costRate: decimal("cost_rate", { precision: 10, scale: 2 }),
+  ratesFrozenAt: timestamp("rates_frozen_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
-});
+}, (t) => ({
+  salesOrderItemIdx: index("time_entries_sales_order_item_idx").on(t.salesOrderItemId),
+}));
 
 export const messageStatusEnum = pgEnum("message_status", ["unread", "read", "processed", "archived"]);
 export const messageTypeEnum = pgEnum("message_type", ["email", "chat", "sms", "other"]);
@@ -663,6 +691,11 @@ export const timesheets = pgTable("timesheets", {
   groupSnapshots: text("group_overrides").notNull(), // JSON con snapshot statici dei gruppi {groupKey: {name, duration, entries, ...}}
   totalDuration: integer("total_duration").notNull(), // Durata totale in minuti
   totalEntries: integer("total_entries").notNull(), // Numero totale entry
+  // Approvazione del cliente (voce 413): data, nome di chi approva e utente che l'ha registrata; nota del rifiuto.
+  approvedAt: timestamp("approved_at"),
+  approvedByName: text("approved_by_name"),
+  approvedByUserId: uuid("approved_by_user_id").references(() => users.id),
+  approvalNote: text("approval_note"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -910,6 +943,8 @@ export const humanResources = pgTable("human_resources", {
   
   // Tariffa base della risorsa (può essere sovrascritta dagli accordi)
   baseHourlyRate: decimal("base_hourly_rate", { precision: 10, scale: 2 }),
+  // Costo orario interno (voce 413): congelato sulle ore alla loro chiusura per il consuntivo dei costi.
+  hourlyCost: decimal("hourly_cost", { precision: 10, scale: 2 }),
   
   // Disponibilità
   isActive: boolean("is_active").default(true).notNull(),
@@ -1615,6 +1650,109 @@ export const resourceAvailability = pgTable("resource_availability", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
+// Assenze, festività e allocazioni previsionali (voce 415). Date di calendario YYYY-MM-DD, estremi inclusi.
+export const timeOffTypeEnum = pgEnum("time_off_type", ["vacation", "leave", "sick", "training", "other"]);
+export const resourceAllocationStatusEnum = pgEnum("resource_allocation_status", ["tentative", "confirmed"]);
+
+// Ferie, permessi e indisponibilità della risorsa: tolte dalla capacità (giornata intera o ore al giorno).
+export const resourceTimeOff = pgTable("resource_time_off", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  humanResourceId: uuid("human_resource_id").references(() => humanResources.id, { onDelete: "cascade" }).notNull(),
+  startDate: date("start_date", { mode: "string" }).notNull(),
+  endDate: date("end_date", { mode: "string" }).notNull(),
+  type: timeOffTypeEnum("type").default("vacation").notNull(),
+  hoursPerDay: real("hours_per_day"), // null = giornata intera
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => ({
+  resourceIdx: index("resource_time_off_resource_idx").on(table.organizationId, table.humanResourceId),
+}));
+
+// Calendario delle festività dell'organizzazione: giorni non lavorativi per tutte le sue risorse.
+export const organizationHolidays = pgTable("organization_holidays", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  date: date("date", { mode: "string" }).notNull(),
+  name: text("name").notNull(),
+  recurring: boolean("recurring").default(false).notNull(), // stesso giorno e mese ogni anno
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  orgDateUnique: uniqueIndex("organization_holidays_org_date_idx").on(table.organizationId, table.date),
+}));
+
+// Prenotazione di una risorsa (o di un ruolo) su un progetto o su una trattativa: ore totali nel periodo.
+export const resourceAllocations = pgTable("resource_allocations", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  humanResourceId: uuid("human_resource_id").references(() => humanResources.id, { onDelete: "cascade" }),
+  role: text("role"), // in alternativa alla risorsa
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "cascade" }),
+  dealId: uuid("deal_id").references(() => deals.id, { onDelete: "cascade" }),
+  startDate: date("start_date", { mode: "string" }).notNull(),
+  endDate: date("end_date", { mode: "string" }).notNull(),
+  hours: decimal("hours", { precision: 8, scale: 2 }).notNull(),
+  status: resourceAllocationStatusEnum("status").default("tentative").notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => ({
+  orgIdx: index("resource_allocations_org_idx").on(table.organizationId, table.startDate),
+}));
+
+export type ResourceTimeOff = typeof resourceTimeOff.$inferSelect;
+export type OrganizationHoliday = typeof organizationHolidays.$inferSelect;
+export type ResourceAllocation = typeof resourceAllocations.$inferSelect;
+
+// Dipendenze tra task (voce 416): il successore parte dopo la fine del predecessore più il ritardo in giorni
+// (negativo = anticipo). Solo fine-inizio; predecessore e successore dello stesso progetto, senza cicli.
+export const taskDependencies = pgTable("task_dependencies", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  predecessorTaskId: uuid("predecessor_task_id").references(() => tasks.id, { onDelete: "cascade" }).notNull(),
+  successorTaskId: uuid("successor_task_id").references(() => tasks.id, { onDelete: "cascade" }).notNull(),
+  type: text("type").default("finish_to_start").notNull(),
+  lagDays: integer("lag_days").default(0).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  pairUnique: uniqueIndex("task_dependencies_pair_idx").on(table.predecessorTaskId, table.successorTaskId),
+  successorIdx: index("task_dependencies_successor_idx").on(table.successorTaskId),
+}));
+
+// Fotografia del piano concordato (voce 416): date e stime di milestone e task al momento dell'ordine.
+// Le voci sono immutabili e servono a misurare lo scostamento del piano corrente.
+export interface ProjectBaselineItem {
+  kind: "milestone" | "task";
+  id: string;
+  name: string;
+  milestoneId: string | null;
+  startDate: string | null; // YYYY-MM-DD
+  endDate: string | null; // YYYY-MM-DD
+  estimatedHours: number | null;
+}
+
+export const projectBaselines = pgTable("project_baselines", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "cascade" }).notNull(),
+  salesOrderId: uuid("sales_order_id").references(() => salesOrders.id, { onDelete: "set null" }),
+  name: text("name").notNull(),
+  note: text("note"),
+  items: jsonb("items").$type<ProjectBaselineItem[]>().notNull(),
+  capturedAt: timestamp("captured_at").defaultNow().notNull(),
+}, (table) => ({
+  projectIdx: index("project_baselines_project_idx").on(table.organizationId, table.projectId),
+}));
+
+export type TaskDependency = typeof taskDependencies.$inferSelect;
+export type ProjectBaseline = typeof projectBaselines.$inferSelect;
+
 export const humanResourcesRelations = relations(humanResources, ({ one, many }) => ({
   user: one(users, { fields: [humanResources.userId], references: [users.id] }),
   linkedUser: one(users, { fields: [humanResources.linkedUserId], references: [users.id], relationName: "linkedUser" }),
@@ -1979,6 +2117,16 @@ export const insertTimeEntrySchema = createInsertSchema(timeEntries).omit({
   createdAt: true,
   updatedAt: true,
   duration: true,
+  salesOrderItemId: true, // Lo imposta solo la conversione in ordine
+  // Voce 413: stato di approvazione e tariffe congelate li gestisce solo il server.
+  approvalStatus: true,
+  approvedAt: true,
+  billRate: true,
+  billRateCurrency: true,
+  rateAgreementId: true,
+  ratePartnerId: true,
+  costRate: true,
+  ratesFrozenAt: true,
 });
 
 export const insertProposalSchema = createInsertSchema(proposals).omit({
@@ -2109,6 +2257,11 @@ export const insertTimesheetSchema = createInsertSchema(timesheets).omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  // Voce 413: l'approvazione si registra solo da POST /api/timesheets/:id/approve.
+  approvedAt: true,
+  approvedByName: true,
+  approvedByUserId: true,
+  approvalNote: true,
 });
 
 export type TimeEntry = typeof timeEntries.$inferSelect;
@@ -2624,6 +2777,94 @@ export const vendorInvoices = pgTable("vendor_invoices", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
+
+// ========== Fatture attive e incassi (voce 412) ==========
+// The Hub Up registra numero e importi delle fatture emesse dal gestionale fiscale (niente formato SdI).
+// Stato salvato: draft → issued → paid, oppure cancelled. «overdue» non si salva: lo calcola la lettura
+// (emessa, non saldata, scadenza passata).
+export const customerInvoiceStatusEnum = pgEnum("customer_invoice_status", ["draft", "issued", "paid", "overdue", "cancelled"]);
+
+export const customerInvoices = pgTable("customer_invoices", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  userId: uuid("user_id").references(() => users.id).notNull(), // chi l'ha creata
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  partnerId: uuid("partner_id").references(() => partners.id).notNull(), // cliente
+  salesOrderId: uuid("sales_order_id").references(() => salesOrders.id, { onDelete: "set null" }),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+
+  // Numero: progressivo per organizzazione e anno, assegnato all'emissione (o quello del gestionale fiscale)
+  invoiceNumber: text("invoice_number"),
+  fiscalYear: integer("fiscal_year"),
+  sequence: integer("sequence"), // valorizzato solo per i numeri assegnati da The Hub Up
+  externalReference: text("external_reference"), // riferimento nel gestionale fiscale
+
+  status: customerInvoiceStatusEnum("status").default("draft").notNull(),
+  issueDate: date("issue_date", { mode: "string" }).notNull(), // YYYY-MM-DD
+  dueDate: date("due_date", { mode: "string" }).notNull(), // YYYY-MM-DD
+
+  subtotal: decimal("subtotal", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  taxAmount: decimal("tax_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  totalAmount: decimal("total_amount", { precision: 12, scale: 2 }).default("0.00").notNull(),
+  paidAmount: decimal("paid_amount", { precision: 12, scale: 2 }).default("0.00").notNull(), // somma degli incassi
+  currency: text("currency").default("EUR").notNull(),
+
+  description: text("description"),
+  notes: text("notes"),
+
+  issuedAt: timestamp("issued_at"),
+  issuedBy: uuid("issued_by").references(() => users.id),
+  paidAt: date("paid_at", { mode: "string" }), // data dell'incasso che l'ha saldata
+  cancelledAt: timestamp("cancelled_at"),
+
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+}, (table) => ({
+  numberIdx: uniqueIndex("customer_invoices_org_year_number_idx").on(table.organizationId, table.fiscalYear, table.invoiceNumber),
+  orgStatusIdx: index("customer_invoices_org_status_idx").on(table.organizationId, table.status),
+  salesOrderIdx: index("customer_invoices_sales_order_idx").on(table.salesOrderId),
+}));
+
+export const customerInvoiceItems = pgTable("customer_invoice_items", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  customerInvoiceId: uuid("customer_invoice_id").references(() => customerInvoices.id, { onDelete: "cascade" }).notNull(),
+  lineNumber: integer("line_number").notNull(),
+  description: text("description").notNull(),
+  quantity: decimal("quantity", { precision: 10, scale: 2 }).notNull(),
+  unitPrice: decimal("unit_price", { precision: 12, scale: 2 }).notNull(),
+  vatRate: decimal("vat_rate", { precision: 5, scale: 2 }).notNull(),
+  lineTotal: decimal("line_total", { precision: 12, scale: 2 }).notNull(), // imponibile della riga
+  taxAmount: decimal("tax_amount", { precision: 12, scale: 2 }).notNull(),
+  // Cosa fattura la riga: una riga d'ordine, una milestone (progetti a corpo) o niente (riga libera)
+  salesOrderItemId: uuid("sales_order_item_id").references(() => salesOrderItems.id, { onDelete: "set null" }),
+  milestoneId: uuid("milestone_id").references(() => projectMilestones.id, { onDelete: "set null" }),
+  projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  invoiceIdx: index("customer_invoice_items_invoice_idx").on(table.customerInvoiceId),
+  orderItemIdx: index("customer_invoice_items_order_item_idx").on(table.salesOrderItemId),
+  milestoneIdx: index("customer_invoice_items_milestone_idx").on(table.milestoneId),
+}));
+
+// Incassi (anche parziali) delle fatture attive
+export const customerPayments = pgTable("customer_payments", {
+  id: uuid("id").primaryKey().default(sql`gen_random_uuid()`),
+  organizationId: uuid("organization_id").references(() => organizations.id).notNull(),
+  userId: uuid("user_id").references(() => users.id).notNull(),
+  customerInvoiceId: uuid("customer_invoice_id").references(() => customerInvoices.id, { onDelete: "cascade" }).notNull(),
+  amount: decimal("amount", { precision: 12, scale: 2 }).notNull(),
+  paymentDate: date("payment_date", { mode: "string" }).notNull(), // YYYY-MM-DD
+  method: text("method"), // bonifico, RiBa, ...
+  reference: text("reference"), // CRO / riferimento bancario
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => ({
+  invoiceIdx: index("customer_payments_invoice_idx").on(table.customerInvoiceId),
+}));
+
+export type CustomerInvoice = typeof customerInvoices.$inferSelect;
+export type CustomerInvoiceItem = typeof customerInvoiceItems.$inferSelect;
+export type CustomerPayment = typeof customerPayments.$inferSelect;
+export type CustomerInvoiceStatus = (typeof customerInvoiceStatusEnum.enumValues)[number];
 
 // Audit Log System - Universal change tracking for all entities
 export const auditActionEnum = pgEnum("audit_action", ["CREATE", "UPDATE", "DELETE"]);
