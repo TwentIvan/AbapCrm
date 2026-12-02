@@ -30,14 +30,15 @@ import { registerProjectPlanRoutes } from "./project-plan-routes";
 import { projectPlanDbStore } from "./project-plan-store";
 import { registerResourcePlanningRoutes } from "./resource-planning-routes";
 import { resourcePlanningDbStore } from "./resource-planning-store";
-import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore } from "./time-billing-store";
+import { defaultBillableForTask, freezeIfNeeded, submitTimesheetEntries, timeApprovalDbStore, updateTimeEntryIfUnchanged } from "./time-billing-store";
 import { checkEntryDelete, checkEntryUpdate, checkManualTimesheetStatus } from "./time-billing";
 import { registerOpenApiRoute } from "./openapi";
 import { storage } from "./storage";
 import { proposalDiscussionContext } from "./proposal-discussion-context";
 import { db } from "./db";
 import { sql, inArray, eq, and, or, desc, asc, isNull, aliasedTable, gte, lte } from "drizzle-orm";
-import { planTimesheetOrder, TimeEntriesAlreadyOrderedError } from "./timesheet-order";
+import { registerTimesheetOrderRoutes } from "./timesheet-order-routes";
+import { rateAgreementsInOrganization } from "./billing-scope";
 import { generateVPNAutomationScript, discoverVPNConnections, discoverAvailableVPNSoftware, testVPNConnection } from "./vpn-automation";
 import { z } from "zod";
 import { createInsertSchema } from "drizzle-zod";
@@ -4265,8 +4266,11 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
       // Ore approvate o già ordinate: durata, task, data e fatturabilità non cambiano (409).
       const lock = checkEntryUpdate(existing, update);
       if (!lock.ok) return res.status(lock.status).json(lock.body);
-      const updated = await storage.updateTimeEntry(req.params.id, update, req.user!.id);
-      if (!updated) return res.sendStatus(404);
+      // Update condizionato allo stato letto: se nel frattempo l'ora è stata approvata o ordinata, 409.
+      const updated = await updateTimeEntryIfUnchanged(existing, update);
+      if (!updated) {
+        return res.status(409).json({ error: "L'ora è cambiata nel frattempo (approvata o ordinata): ricarica e riprova", reason: "changed" });
+      }
       res.json(await freezeIfNeeded(existing, updated));
     } catch (error) {
       res.status(400).json({ error: "Invalid time entry data" });
@@ -4357,7 +4361,9 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
         groupSnapshots: JSON.stringify(groupSnapshots),
         totalDuration: req.body.totalDuration,
         totalEntries: req.body.totalEntries,
-        userId: req.user!.id
+        userId: req.user!.id,
+        // Organizzazione della richiesta: le route di approvazione filtrano anche per questa (punto 10 t36).
+        organizationId: getOptionalOrganizationId(req),
       });
 
       const timesheet = await storage.createTimesheet(timesheetData);
@@ -4378,6 +4384,7 @@ Validato il: ${vpnConnection.scriptValidatedAt ? new Date(vpnConnection.scriptVa
         approvedByUserId: _approvedByUserId,
         approvalNote: _approvalNote,
         userId: _userId,
+        organizationId: _organizationId,
         id: _id,
         ...update
       } = req.body ?? {};
@@ -7630,68 +7637,50 @@ PROCESSO: <testo con punti numerati>`,
     }
   });
 
-  // Ordine di vendita dalle ore (voce 411): tariffa dall'accordo tariffario valido per ogni ora, righe per progetto,
-  // tipo di lavoro e accordo, IVA del partner o dell'organizzazione, nessuna ora in due ordini.
-  // 400 input non valido, 404 partner o ore fuori perimetro, 409 ore già ordinate, 422 tariffa non risolvibile.
-  // Un eventuale hourlyRate nel corpo è ignorato: il prezzo viene solo dagli accordi.
-  app.post("/api/sales-orders/from-timesheet", async (req, res) => {
-    if (!req.isAuthenticated()) return res.sendStatus(401);
-    const organizationId = getOptionalOrganizationId(req);
-    if (!organizationId) return sendOrganizationRequired(res);
-    const userId = req.user!.id;
-    try {
-      const result = await planTimesheetOrder(req.body ?? {}, {
-        getPartner: async (partnerId) => {
-          const partner = await storage.getPartner(partnerId, userId, organizationId);
-          return partner ? { id: partner.id, vatRate: partner.vatRate ?? null } : undefined;
-        },
-        getOrganizationVatRate: async () => (await storage.getOrganization(organizationId))?.defaultVatRate,
-        getTimeEntries: (ids) => db.select().from(timeEntries).where(and(
-          inArray(timeEntries.id, ids),
-          eq(timeEntries.userId, userId),
-          eq(timeEntries.organizationId, organizationId),
-        )),
-        getTasks: (ids) => db.select({ id: tasks.id, title: tasks.title, projectId: tasks.projectId, taskType: tasks.taskType })
-          .from(tasks).where(inArray(tasks.id, ids)),
-        getProjects: (ids) => db.select({ id: projects.id, name: projects.name })
-          .from(projects).where(inArray(projects.id, ids)),
-        getHumanResourceId: async (entryUserId) => {
-          const [resource] = await db.select({ id: humanResources.id }).from(humanResources).where(and(
-            eq(humanResources.linkedUserId, entryUserId),
-            eq(humanResources.organizationId, organizationId),
-          )).limit(1);
-          return resource?.id;
-        },
-        getRateAgreements: () => storage.getRateAgreements(userId),
-        findOrderedInItems: async (ids) => {
-          const rows = await db
-            .select({ salesOrderItemId: salesOrderItems.id, salesOrderId: salesOrderItems.salesOrderId, timeEntryIds: salesOrderItems.timeEntryIds })
-            .from(salesOrderItems)
-            .innerJoin(salesOrders, eq(salesOrders.id, salesOrderItems.salesOrderId))
-            .where(and(
-              eq(salesOrders.userId, userId),
-              sql`${salesOrderItems.timeEntryIds} && ARRAY[${sql.join(ids.map((id) => sql`${id}`), sql`, `)}]::text[]`,
-            ));
-          const wanted = new Set(ids);
-          return rows.flatMap((row) => (row.timeEntryIds ?? [])
-            .filter((id) => wanted.has(id))
-            .map((timeEntryId) => ({ timeEntryId, salesOrderItemId: row.salesOrderItemId, salesOrderId: row.salesOrderId })));
-        },
-      });
-      if (!result.ok) return res.status(result.status).json(result.body);
-
-      const { order, items } = await storage.createSalesOrderFromTimesheet(result.plan, { userId, organizationId });
-      res.status(201).json({ ...order, items, vatRate: result.plan.vatRate });
-    } catch (error) {
-      if (error instanceof TimeEntriesAlreadyOrderedError) {
-        return res.status(409).json({
-          error: "Alcune ore sono già in un ordine",
-          alreadyOrdered: error.timeEntryIds.map((timeEntryId) => ({ timeEntryId, salesOrderItemId: null, salesOrderId: null })),
-        });
-      }
-      console.error("Sales order conversion error:", error);
-      res.status(500).json({ error: "Impossibile creare l'ordine dalle ore" });
-    }
+  // Ordine di vendita dalle ore (voce 411): route in timesheet-order-routes.ts, qui le letture e la scrittura.
+  registerTimesheetOrderRoutes(app, {
+    planDeps: ({ userId, organizationId }) => ({
+      getPartner: async (partnerId) => {
+        const partner = await storage.getPartner(partnerId, userId, organizationId);
+        return partner ? { id: partner.id, vatRate: partner.vatRate ?? null } : undefined;
+      },
+      getOrganizationVatRate: async () => (await storage.getOrganization(organizationId))?.defaultVatRate,
+      getTimeEntries: (ids) => db.select().from(timeEntries).where(and(
+        inArray(timeEntries.id, ids),
+        eq(timeEntries.userId, userId),
+        eq(timeEntries.organizationId, organizationId),
+      )),
+      getTasks: (ids) => db.select({ id: tasks.id, title: tasks.title, projectId: tasks.projectId, taskType: tasks.taskType })
+        .from(tasks).where(inArray(tasks.id, ids)),
+      getProjects: (ids) => db.select({ id: projects.id, name: projects.name })
+        .from(projects).where(inArray(projects.id, ids)),
+      getHumanResourceId: async (entryUserId) => {
+        const [resource] = await db.select({ id: humanResources.id }).from(humanResources).where(and(
+          eq(humanResources.linkedUserId, entryUserId),
+          eq(humanResources.organizationId, organizationId),
+        )).limit(1);
+        return resource?.id;
+      },
+      // Accordi dell'organizzazione della richiesta (o senza organizzazione, precedenti): punto 11 t36.
+      getRateAgreements: () => db.select().from(rateAgreements)
+        .where(rateAgreementsInOrganization(userId, organizationId))
+        .orderBy(desc(rateAgreements.priority), desc(rateAgreements.updatedAt)),
+      findOrderedInItems: async (ids) => {
+        const rows = await db
+          .select({ salesOrderItemId: salesOrderItems.id, salesOrderId: salesOrderItems.salesOrderId, timeEntryIds: salesOrderItems.timeEntryIds })
+          .from(salesOrderItems)
+          .innerJoin(salesOrders, eq(salesOrders.id, salesOrderItems.salesOrderId))
+          .where(and(
+            eq(salesOrders.userId, userId),
+            sql`${salesOrderItems.timeEntryIds} && ARRAY[${sql.join(ids.map((id) => sql`${id}`), sql`, `)}]::text[]`,
+          ));
+        const wanted = new Set(ids);
+        return rows.flatMap((row) => (row.timeEntryIds ?? [])
+          .filter((id) => wanted.has(id))
+          .map((timeEntryId) => ({ timeEntryId, salesOrderItemId: row.salesOrderItemId, salesOrderId: row.salesOrderId })));
+      },
+    }),
+    createOrder: (plan, scope) => storage.createSalesOrderFromTimesheet(plan, scope),
   });
 
   // Sales Order Items
@@ -7789,6 +7778,8 @@ PROCESSO: <testo con punti numerati>`,
       const agreementData = insertRateAgreementSchema.parse({
         ...req.body,
         userId: req.user!.id,
+        // Organizzazione della richiesta: l'accordo vale solo lì (punto 11 t36).
+        organizationId: getOptionalOrganizationId(req),
         groupingValues: JSON.stringify(req.body.groupingValues),
         validFrom: req.body.validFrom ? new Date(req.body.validFrom) : new Date(),
         validTo: req.body.validTo ? new Date(req.body.validTo) : null
@@ -7804,8 +7795,9 @@ PROCESSO: <testo con punti numerati>`,
   app.put("/api/rate-agreements/:id", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
+      const { organizationId: _organizationId, userId: _userId, id: _id, ...body } = req.body ?? {};
       const updateData = {
-        ...req.body,
+        ...body,
         groupingValues: req.body.groupingValues ? JSON.stringify(req.body.groupingValues) : undefined,
         validFrom: req.body.validFrom ? new Date(req.body.validFrom) : undefined,
         validTo: req.body.validTo ? new Date(req.body.validTo) : undefined

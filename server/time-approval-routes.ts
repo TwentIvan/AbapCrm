@@ -33,18 +33,35 @@ export interface TimeApprovalStore {
   /** Ore dell'utente tra quelle indicate, con l'organizzazione di ciascuna (per distinguere il fuori perimetro). */
   getEntries(userId: string, ids: string[]): Promise<Array<ApprovalEntry & { organizationId: string }>>;
   /**
-   * Applica i cambi di stato (solo a ore ancora non ordinate) e, se indicato, aggiorna il timesheet, tutto in una
-   * transazione. `undefined` se il timesheet non è più dell'utente.
+   * Applica i cambi di stato (solo a ore ancora non ordinate e ancora nello stato di partenza `fromStatus`) e, se
+   * indicato, aggiorna il timesheet se è ancora nello stato `expectedStatus`, tutto in una transazione.
+   * `undefined` se il timesheet non è più dell'utente; ApprovalConflictError (e nessuna modifica) se un'ora o il
+   * timesheet sono cambiati dopo la lettura.
    */
   commitApproval(
     scope: TimeScope,
     updates: ApprovalUpdate[],
-    timesheet?: { id: string; patch: TimesheetApprovalPatch },
+    timesheet?: { id: string; expectedStatus: string; patch: TimesheetApprovalPatch },
   ): Promise<Timesheet | null | undefined>;
-  getTimesheet(userId: string, id: string): Promise<Timesheet | undefined>;
+  /** Timesheet dell'utente nell'organizzazione della richiesta. */
+  getTimesheet(scope: TimeScope, id: string): Promise<Timesheet | undefined>;
   /** Ore chiuse dell'utente nell'organizzazione, filtrate per data (YYYY-MM-DD, estremi inclusi) e progetto. */
   listForBillability(scope: TimeScope, filters: { from?: string; to?: string; projectId?: string }): Promise<BillabilityRow[]>;
 }
+
+/** Ore o timesheet cambiati da un'altra richiesta tra la lettura e la scrittura: la route risponde 409. */
+export class ApprovalConflictError extends Error {
+  constructor(readonly timeEntryIds: string[], readonly timesheetChanged = false) {
+    super("Ore o timesheet cambiati nel frattempo");
+    this.name = "ApprovalConflictError";
+  }
+}
+
+const conflictBody = (error: ApprovalConflictError) => ({
+  error: "Le ore o il timesheet sono cambiati nel frattempo: ricarica e riprova",
+  changedTimeEntryIds: error.timeEntryIds,
+  timesheetChanged: error.timesheetChanged,
+});
 
 export interface TimeApprovalRouteOptions {
   now?: () => Date;
@@ -113,6 +130,7 @@ export function registerTimeApprovalRoutes(app: Express, store: TimeApprovalStor
       await store.commitApproval(scope, decision.value);
       res.json({ action: parsed.value.action, updated: decision.value });
     } catch (error) {
+      if (error instanceof ApprovalConflictError) return res.status(409).json(conflictBody(error));
       fail500(res, "approvazione delle ore", error);
     }
   });
@@ -163,7 +181,7 @@ export function registerTimeApprovalRoutes(app: Express, store: TimeApprovalStor
     if (!scope) return;
     if (!UUID.test(req.params.id)) return res.status(404).json({ error: "Timesheet non trovato" });
     try {
-      const timesheet = await store.getTimesheet(scope.userId, req.params.id);
+      const timesheet = await store.getTimesheet(scope, req.params.id);
       if (!timesheet) return res.status(404).json({ error: "Timesheet non trovato" });
 
       let patch: TimesheetApprovalPatch;
@@ -200,10 +218,11 @@ export function registerTimeApprovalRoutes(app: Express, store: TimeApprovalStor
       }
       const decision = decideApproval(entries.value, action, patch.approvedAt ?? now());
       if (!decision.ok) return res.status(decision.status).json(decision.body);
-      const saved = await store.commitApproval(scope, decision.value, { id: timesheet.id, patch });
+      const saved = await store.commitApproval(scope, decision.value, { id: timesheet.id, expectedStatus: timesheet.status, patch });
       if (!saved) return res.status(404).json({ error: "Timesheet non trovato" });
       res.json({ timesheet: saved, updated: decision.value });
     } catch (error) {
+      if (error instanceof ApprovalConflictError) return res.status(409).json(conflictBody(error));
       fail500(res, `timesheet (${action})`, error);
     }
   }

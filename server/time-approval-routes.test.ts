@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import express from "express";
 import request from "supertest";
 import type { Timesheet } from "@shared/schema";
-import { registerTimeApprovalRoutes, type BillabilityRow, type TimeApprovalStore } from "./time-approval-routes";
+import { ApprovalConflictError, registerTimeApprovalRoutes, type BillabilityRow, type TimeApprovalStore } from "./time-approval-routes";
 import type { ApprovalEntry } from "./time-billing";
 
 const ORG = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -23,14 +23,23 @@ function memoryStore() {
   const timesheet = { id: TS, userId: USER, status: "sent", timeEntryIds: [E(1), E(2), MISSING] } as unknown as Timesheet;
   const billability: BillabilityRow[] = [];
   const store: TimeApprovalStore = {
-    getEntries: async (_userId, ids) => ids.map((id) => entries.get(id)).filter((e): e is Row => !!e),
+    // Copie, come una lettura dal database: le modifiche successive non le toccano.
+    getEntries: async (_userId, ids) => ids.map((id) => entries.get(id)).filter((e): e is Row => !!e).map((e) => ({ ...e })),
+    // Come lo store reale: tutto o niente, solo se ore e timesheet sono ancora nello stato letto.
     commitApproval: async (_scope, updates, ts) => {
+      const changed = updates.filter((u) => {
+        const e = entries.get(u.id);
+        return !e || e.approvalStatus !== u.fromStatus || e.salesOrderItemId;
+      });
+      if (changed.length) throw new ApprovalConflictError(changed.map((u) => u.id));
+      if (ts && timesheet.status !== ts.expectedStatus) throw new ApprovalConflictError([], true);
       for (const u of updates) Object.assign(entries.get(u.id)!, { approvalStatus: u.approvalStatus, approvedAt: u.approvedAt });
       if (!ts) return null;
       Object.assign(timesheet, ts.patch);
       return timesheet;
     },
-    getTimesheet: async (userId, id) => (userId === USER && id === TS ? timesheet : undefined),
+    getTimesheet: async (scope, id) =>
+      (scope.userId === USER && id === TS && (timesheet.organizationId ?? ORG) === scope.organizationId ? timesheet : undefined),
     listForBillability: async () => billability,
   };
   return { store, entries, add, timesheet, billability };
@@ -89,6 +98,45 @@ describe("POST /api/time-entries/approval", () => {
   });
 });
 
+describe("cambi concorrenti (punto 9 t36)", () => {
+  it("409 senza modifiche se un'ora cambia stato tra la lettura e la scrittura", async () => {
+    const m = memoryStore();
+    m.add(1, { approvalStatus: "submitted" });
+    m.add(2, { approvalStatus: "submitted" });
+    const read = m.store.getEntries;
+    m.store.getEntries = async (userId, ids) => {
+      const rows = await read(userId, ids);
+      m.entries.get(E(2))!.approvalStatus = "rejected"; // un'altra richiesta la rifiuta subito dopo la lettura
+      return rows;
+    };
+    const res = await request(appWith(m.store)).post("/api/time-entries/approval").set("X-Organization-Id", ORG)
+      .send({ action: "approve", timeEntryIds: [E(1), E(2)] });
+    expect(res.status).toBe(409);
+    expect(res.body.changedTimeEntryIds).toEqual([E(2)]);
+    expect(m.entries.get(E(1))!.approvalStatus).toBe("submitted");
+    expect(m.entries.get(E(2))!.approvalStatus).toBe("rejected");
+  });
+
+  it("409 se il timesheet cambia stato tra la lettura e la scrittura", async () => {
+    const m = memoryStore();
+    m.add(1, { approvalStatus: "submitted" });
+    m.add(2, { approvalStatus: "submitted" });
+    const read = m.store.getTimesheet;
+    m.store.getTimesheet = async (...args) => {
+      const row = await read(...args);
+      const copy = row ? ({ ...row } as Timesheet) : row;
+      m.timesheet.status = "invoiced"; // segnato come fatturato da un'altra richiesta
+      return copy;
+    };
+    const res = await request(appWith(m.store)).post(`/api/timesheets/${TS}/approve`).set("X-Organization-Id", ORG)
+      .send({ approvedByName: "M" });
+    expect(res.status).toBe(409);
+    expect(res.body.timesheetChanged).toBe(true);
+    expect(m.timesheet.status).toBe("invoiced");
+    expect(m.entries.get(E(1))!.approvalStatus).toBe("submitted");
+  });
+});
+
 describe("approvazione del timesheet", () => {
   let m: ReturnType<typeof memoryStore>;
   beforeEach(() => {
@@ -142,6 +190,14 @@ describe("approvazione del timesheet", () => {
     expect(ok.status).toBe(200);
     expect(m.timesheet).toMatchObject({ status: "draft", approvedAt: null, approvedByName: null });
     expect(m.entries.get(E(1))!.approvalStatus).toBe("draft");
+  });
+
+  it("404 per un timesheet di un'altra organizzazione (punto 10 t36)", async () => {
+    (m.timesheet as { organizationId: string | null }).organizationId = OTHER_ORG;
+    const res = await request(appWith(m.store)).post(`/api/timesheets/${TS}/approve`).set("X-Organization-Id", ORG).send({ approvedByName: "M" });
+    expect(res.status).toBe(404);
+    expect(m.timesheet.status).toBe("sent");
+    expect(m.entries.get(E(1))!.approvalStatus).toBe("submitted");
   });
 
   it("404 per un timesheet altrui o un'ora di un'altra organizzazione", async () => {

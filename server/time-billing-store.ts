@@ -1,10 +1,11 @@
 // Accesso al database per la voce 413: tariffe congelate sulle ore, approvazione e tasso di fatturabilità.
 
 import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
-import { humanResources, projects, rateAgreements, tasks, timeEntries, timesheets, type TimeEntry, type Timesheet } from "@shared/schema";
+import { humanResources, projects, rateAgreements, tasks, timeEntries, timesheets, type InsertTimeEntry, type TimeEntry, type Timesheet } from "@shared/schema";
 import { db } from "./db";
+import { rateAgreementsInOrganization, timesheetInOrganization } from "./billing-scope";
 import { defaultIsBillable, freezeRates, isClosedEntry, shouldFreeze } from "./time-billing";
-import type { BillabilityRow, TimeApprovalStore } from "./time-approval-routes";
+import { ApprovalConflictError, type BillabilityRow, type TimeApprovalStore } from "./time-approval-routes";
 
 /** Fatturabilità predefinita di una nuova ora del task (dal task, altrimenti dal progetto). */
 export async function defaultBillableForTask(task: { isBillable: boolean | null; projectId: string | null }): Promise<boolean> {
@@ -27,7 +28,8 @@ export async function freezeTimeEntryRates(entry: TimeEntry, now = new Date()): 
     .from(humanResources)
     .where(and(eq(humanResources.linkedUserId, entry.userId), eq(humanResources.organizationId, entry.organizationId)))
     .limit(1);
-  const agreements = await db.select().from(rateAgreements).where(eq(rateAgreements.userId, entry.userId));
+  // Solo gli accordi dell'organizzazione dell'ora (o senza organizzazione, precedenti).
+  const agreements = await db.select().from(rateAgreements).where(rateAgreementsInOrganization(entry.userId, entry.organizationId));
   const frozen = freezeRates(
     { startTime: entry.startTime, task: task ?? undefined, project: project ?? undefined, humanResource: humanResource ?? undefined, agreements },
     now,
@@ -39,6 +41,28 @@ export async function freezeTimeEntryRates(entry: TimeEntry, now = new Date()): 
     .where(and(eq(timeEntries.id, entry.id), isNull(timeEntries.salesOrderItemId), sql`${timeEntries.approvalStatus} <> 'approved'`))
     .returning();
   return updated ?? entry;
+}
+
+/**
+ * Modifica di un'ora solo se approvazione e collegamento all'ordine sono ancora quelli letti (`existing`), così il
+ * controllo dei campi bloccati non può essere scavalcato da un'approvazione o un ordine arrivati nel frattempo.
+ * `undefined` se l'ora non è più in quello stato (la route risponde 409).
+ */
+export async function updateTimeEntryIfUnchanged(
+  existing: Pick<TimeEntry, "id" | "userId" | "approvalStatus" | "salesOrderItemId">,
+  update: Partial<InsertTimeEntry>,
+): Promise<TimeEntry | undefined> {
+  const [updated] = await db
+    .update(timeEntries)
+    .set({ ...update, updatedAt: new Date() })
+    .where(and(
+      eq(timeEntries.id, existing.id),
+      eq(timeEntries.userId, existing.userId),
+      eq(timeEntries.approvalStatus, existing.approvalStatus),
+      existing.salesOrderItemId ? eq(timeEntries.salesOrderItemId, existing.salesOrderItemId) : isNull(timeEntries.salesOrderItemId),
+    ))
+    .returning();
+  return updated;
 }
 
 /** Congela se la scrittura lo richiede (chiusura, primo congelamento, cambio di task o data); errori solo nel log. */
@@ -92,25 +116,37 @@ export const timeApprovalDbStore: TimeApprovalStore = {
   async commitApproval(scope, updates, timesheet) {
     return db.transaction(async (tx) => {
       const at = new Date();
+      const changed: string[] = [];
       for (const u of updates) {
-        await tx
+        const rows = await tx
           .update(timeEntries)
           .set({ approvalStatus: u.approvalStatus, approvedAt: u.approvedAt, updatedAt: at })
           .where(and(
             eq(timeEntries.id, u.id),
             eq(timeEntries.userId, scope.userId),
             eq(timeEntries.organizationId, scope.organizationId),
+            // Solo se è ancora nello stato letto: un'altra richiesta potrebbe averla cambiata nel frattempo.
+            eq(timeEntries.approvalStatus, u.fromStatus),
             // Un'ora ordinata nel frattempo non cambia più approvazione.
             isNull(timeEntries.salesOrderItemId),
-          ));
+          ))
+          .returning({ id: timeEntries.id });
+        if (!rows.length) changed.push(u.id);
       }
+      // Tutto o niente: l'errore annulla la transazione.
+      if (changed.length) throw new ApprovalConflictError(changed);
       if (!timesheet) return null;
+      const owned = timesheetInOrganization(timesheet.id, scope);
       const [saved] = await tx
         .update(timesheets)
         .set({ ...timesheet.patch, updatedAt: at })
-        .where(and(eq(timesheets.id, timesheet.id), eq(timesheets.userId, scope.userId)))
+        .where(and(owned, eq(timesheets.status, timesheet.expectedStatus as Timesheet["status"])))
         .returning();
-      if (!saved) throw new TimesheetGoneError();
+      if (!saved) {
+        const [still] = await tx.select({ id: timesheets.id }).from(timesheets).where(owned);
+        if (still) throw new ApprovalConflictError([], true);
+        throw new TimesheetGoneError();
+      }
       return saved as Timesheet;
     }).catch((error) => {
       if (error instanceof TimesheetGoneError) return undefined;
@@ -118,8 +154,8 @@ export const timeApprovalDbStore: TimeApprovalStore = {
     });
   },
 
-  async getTimesheet(userId, id) {
-    const [row] = await db.select().from(timesheets).where(and(eq(timesheets.id, id), eq(timesheets.userId, userId)));
+  async getTimesheet(scope, id) {
+    const [row] = await db.select().from(timesheets).where(timesheetInOrganization(id, scope));
     return row;
   },
 

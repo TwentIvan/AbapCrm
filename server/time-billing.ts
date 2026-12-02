@@ -152,7 +152,8 @@ export function checkEntryDelete(existing: LockableEntry): Result<null> {
 }
 
 export type ApprovalEntry = Pick<LockableEntry, "id" | "approvalStatus" | "salesOrderItemId" | "isRunning" | "duration">;
-export type ApprovalUpdate = { id: string; approvalStatus: ApprovalStatus; approvedAt: Date | null };
+/** Cambio di stato di un'ora; `fromStatus` è lo stato letto prima della decisione, condizione dell'update. */
+export type ApprovalUpdate = { id: string; fromStatus: ApprovalStatus; approvalStatus: ApprovalStatus; approvedAt: Date | null };
 export type ApprovalConflict = { timeEntryId: string; approvalStatus: string; reason: string };
 
 const NEXT: Record<ApprovalAction, Partial<Record<ApprovalStatus, ApprovalStatus | "noop">>> = {
@@ -187,7 +188,7 @@ export function decideApproval(entries: readonly ApprovalEntry[], action: Approv
       notClosed.push(entry.id);
       continue;
     }
-    updates.push({ id: entry.id, approvalStatus: next, approvedAt: next === "approved" ? approvedAt : null });
+    updates.push({ id: entry.id, fromStatus: current, approvalStatus: next, approvedAt: next === "approved" ? approvedAt : null });
   }
   if (notClosed.length) {
     return { ok: false, status: 400, body: { error: "Ore ancora in corso o senza durata", timeEntryIds: notClosed } };
