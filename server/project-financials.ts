@@ -2,9 +2,15 @@
 //
 // Ricavi
 // - Ordinato: righe d'ordine del progetto negli ordini inviati, accettati, fatturati o incassati (le bozze a parte).
-// - Consuntivato: ore fatturabili alla tariffa congelata sull'ora (voce 413) — o, per le ore mai congelate, alla tariffa
-//   dell'accordo valido oggi — più le righe fatturate che non vengono da ore (milestone, righe a corpo, righe libere):
-//   le righe d'ordine create dal timesheet sono già contate come ore.
+// - Ore valorizzate: ore fatturabili alla tariffa congelata sull'ora (voce 413) — o, per le ore mai congelate, alla
+//   tariffa dell'accordo valido oggi. Le ore rifiutate dal cliente (approvalStatus "rejected") restano fuori dal ricavo
+//   (ma nel costo, perché sono state lavorate); approvate e da approvare (bozza o inviate) sono esposte a parte.
+// - Consuntivato = max(ore valorizzate, fatturato) per progetto (correzione t36, punto 1). Le ore possono essere
+//   fatturate anche con righe da preventivo o libere, che non portano i riferimenti alle ore: sommare ore valorizzate
+//   e fatturato «non da timesheet» conterebbe due volte quelle ore. Il massimo non conta mai due volte lo stesso
+//   importo: finché le ore non sono fatturate vale il loro valore, quando il fatturato le supera vale il fatturato.
+//   Limite noto: su un progetto con milestone a corpo e, in più, ore fatturabili non ancora fatturate, il consuntivato
+//   è sottostimato (vale il maggiore dei due, non la somma). `actualSource` dice quale dei due è stato preso.
 // Costi
 // - Interno: ore chiuse (fatturabili o no) al costo orario congelato o, se mancante, a quello attuale della risorsa.
 // - Esterno: fatture fornitori del progetto (consuntivo) e, per la stima a finire, il residuo non ancora fatturato
@@ -43,6 +49,8 @@ export type FinancialTask = {
 /** Ora del progetto con tariffa e costo già risolti (congelati, oppure attuali se `ratesFrozen` è false). */
 export type FinancialHour = {
   duration: number | null;
+  /** Stato di approvazione del cliente: draft, submitted, approved, rejected. */
+  approvalStatus: string;
   isRunning: boolean;
   isBillable: boolean;
   billRate: string | null;
@@ -78,6 +86,7 @@ export type FinancialWarningCode =
   | "uncosted_hours"
   | "current_rates"
   | "other_currency"
+  | "rejected_hours"
   | "no_budget";
 
 export type FinancialWarning = { code: FinancialWarningCode; message: string };
@@ -90,12 +99,17 @@ export type ProjectFinancials = {
     /** Righe d'ordine negli ordini non in bozza né annullati. */
     ordered: string;
     orderedDraft: string;
-    /** Ore fatturabili valorizzate. */
+    /** Ore fatturabili valorizzate, senza le rifiutate. */
     hoursValue: string;
-    /** Fatturato non da ore (milestone, righe a corpo o libere). */
+    /** Di cui ore approvate dal cliente. */
+    hoursValueApproved: string;
+    /** Di cui ore da approvare (bozza o inviate). */
+    hoursValuePending: string;
+    /** Fatturato non da ore (milestone, righe a corpo o libere): informativo, è già dentro `invoiced`. */
     fixedInvoiced: string;
-    /** Consuntivato = hoursValue + fixedInvoiced. */
+    /** Consuntivato = max(hoursValue, invoiced): vedi l'intestazione del modulo. */
     actual: string;
+    actualSource: "hours" | "invoiced";
     /** Tutte le righe fatturate del progetto (fatture emesse, incassate o scadute). */
     invoiced: string;
   };
@@ -112,7 +126,13 @@ export type ProjectFinancials = {
   margin: { amount: string; percent: number | null };
   hours: {
     total: number;
+    /** Ore fatturabili, senza le rifiutate. */
     billable: number;
+    approvedBillable: number;
+    /** Ore fatturabili in bozza o inviate al cliente, non ancora approvate. */
+    pendingBillable: number;
+    /** Ore fatturabili rifiutate dal cliente: fuori dal ricavo. */
+    rejectedBillable: number;
     unpricedBillable: number;
     uncosted: number;
     /** Ore valorizzate alle tariffe e ai costi attuali perché mai congelate. */
@@ -181,12 +201,16 @@ export function computeProjectFinancials(input: ProjectFinancialsInput): Project
   // Ore: valore, costo e fatturabilità.
   let totalMin = 0;
   let billableMin = 0;
+  let approvedMin = 0;
+  let pendingMin = 0;
+  let rejectedMin = 0;
   let pricedBillableMin = 0;
   let unpricedMin = 0;
   let costedMin = 0;
   let uncostedMin = 0;
   let currentRatesMin = 0;
   let hoursValue = 0;
+  let hoursValueApproved = 0;
   let internal = 0;
   for (const h of input.hours) {
     if (!isClosedEntry(h)) continue;
@@ -199,7 +223,14 @@ export function computeProjectFinancials(input: ProjectFinancialsInput): Project
       costedMin += minutes;
     } else uncostedMin += minutes;
     if (!h.isBillable) continue;
+    if (h.approvalStatus === "rejected") {
+      rejectedMin += minutes;
+      continue;
+    }
     billableMin += minutes;
+    const approved = h.approvalStatus === "approved";
+    if (approved) approvedMin += minutes;
+    else pendingMin += minutes;
     const rate = toNumber(h.billRate);
     if (rate === null || rate < 0) {
       unpricedMin += minutes;
@@ -207,7 +238,9 @@ export function computeProjectFinancials(input: ProjectFinancialsInput): Project
       unpricedMin += minutes;
       otherCurrency++;
     } else {
-      hoursValue += Math.round((rate * minutes * 100) / 60);
+      const value = Math.round((rate * minutes * 100) / 60);
+      hoursValue += value;
+      if (approved) hoursValueApproved += value;
       pricedBillableMin += minutes;
     }
   }
@@ -262,7 +295,9 @@ export function computeProjectFinancials(input: ProjectFinancialsInput): Project
     else if (PURCHASE_ORDER_ACTIVE.has(po.status)) externalCommitted += Math.max(0, net - (invoicedByPo.get(po.id) ?? 0));
   }
 
-  const actualRevenue = hoursValue + fixedInvoiced;
+  // Niente doppio conteggio delle ore fatturate con righe da preventivo o libere (t36, punto 1).
+  const actualSource: "hours" | "invoiced" = invoiced > hoursValue ? "invoiced" : "hours";
+  const actualRevenue = Math.max(hoursValue, invoiced);
   const actualCost = internal + externalInvoiced;
   const margin = actualRevenue - actualCost;
 
@@ -320,6 +355,9 @@ export function computeProjectFinancials(input: ProjectFinancialsInput): Project
   if (currentRatesMin > 0) {
     warnings.push({ code: "current_rates", message: `${hoursOf(currentRatesMin)} ore senza tariffa congelata: valorizzate con tariffe e costi attuali` });
   }
+  if (rejectedMin > 0) {
+    warnings.push({ code: "rejected_hours", message: `${hoursOf(rejectedMin)} ore fatturabili rifiutate dal cliente: escluse dal ricavo` });
+  }
   if (otherCurrency > 0) {
     warnings.push({ code: "other_currency", message: `${otherCurrency} importi in valuta diversa da ${PROJECT_CURRENCY} esclusi dal calcolo` });
   }
@@ -332,8 +370,11 @@ export function computeProjectFinancials(input: ProjectFinancialsInput): Project
       ordered: fromCents(ordered),
       orderedDraft: fromCents(orderedDraft),
       hoursValue: fromCents(hoursValue),
+      hoursValueApproved: fromCents(hoursValueApproved),
+      hoursValuePending: fromCents(hoursValue - hoursValueApproved),
       fixedInvoiced: fromCents(fixedInvoiced),
       actual: fromCents(actualRevenue),
+      actualSource,
       invoiced: fromCents(invoiced),
     },
     cost: {
@@ -347,6 +388,9 @@ export function computeProjectFinancials(input: ProjectFinancialsInput): Project
     hours: {
       total: hoursOf(totalMin),
       billable: hoursOf(billableMin),
+      approvedBillable: hoursOf(approvedMin),
+      pendingBillable: hoursOf(pendingMin),
+      rejectedBillable: hoursOf(rejectedMin),
       unpricedBillable: hoursOf(unpricedMin),
       uncosted: hoursOf(uncostedMin),
       atCurrentRates: hoursOf(currentRatesMin),

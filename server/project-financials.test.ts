@@ -9,6 +9,7 @@ import {
 
 const hour = (over: Partial<FinancialHour> = {}): FinancialHour => ({
   duration: 60,
+  approvalStatus: "approved",
   isRunning: false,
   isBillable: true,
   billRate: "100.00",
@@ -70,8 +71,55 @@ describe("computeProjectFinancials", () => {
       hours: [hour({ duration: 240 })],
     }));
     expect(f.revenue).toMatchObject({ ordered: "1200.00", orderedDraft: "500.00", invoiced: "700.00", fixedInvoiced: "300.00" });
-    // 4 ore × 100 + 300 a corpo: la riga da timesheet (400) è già nelle ore.
+    // max(4 ore × 100, fatturato 700): le ore fatturate non contano due volte.
     expect(f.revenue.actual).toBe("700.00");
+  });
+
+  it("t36 punto 1: ore fatturate con righe da preventivo o libere non contano due volte", () => {
+    // 10 ore × 100 = 1000, fatturate con una riga libera (non da timesheet) da 1000.
+    const f = computeProjectFinancials(input({
+      hours: [hour({ duration: 600 })],
+      invoiceLines: [{ lineTotal: "1000.00", invoiceStatus: "issued", currency: "EUR", fromTimesheet: false }],
+    }));
+    expect(f.revenue).toMatchObject({ hoursValue: "1000.00", fixedInvoiced: "1000.00", invoiced: "1000.00", actual: "1000.00" });
+    expect(f.margin.amount).toBe("600.00"); // 1000 − 10 h × 40
+  });
+
+  it("t36 punto 1: consuntivato = massimo tra ore valorizzate e fatturato", () => {
+    // Ore non ancora tutte fatturate: vale il valore delle ore.
+    const partial = computeProjectFinancials(input({
+      hours: [hour({ duration: 600 })],
+      invoiceLines: [{ lineTotal: "400.00", invoiceStatus: "paid", currency: "EUR", fromTimesheet: false }],
+    }));
+    expect(partial.revenue).toMatchObject({ actual: "1000.00", actualSource: "hours" });
+    // Fatturato oltre le ore (preventivo a corpo, ore da timesheet e libere insieme): vale il fatturato.
+    const over = computeProjectFinancials(input({
+      hours: [hour({ duration: 300 })],
+      invoiceLines: [
+        { lineTotal: "300.00", invoiceStatus: "issued", currency: "EUR", fromTimesheet: true },
+        { lineTotal: "1200.00", invoiceStatus: "issued", currency: "EUR", fromTimesheet: false },
+        { lineTotal: "999.00", invoiceStatus: "draft", currency: "EUR", fromTimesheet: false },
+      ],
+    }));
+    expect(over.revenue).toMatchObject({ hoursValue: "500.00", invoiced: "1500.00", actual: "1500.00", actualSource: "invoiced" });
+  });
+
+  it("t36 punto 2: ore rifiutate fuori dal ricavo, approvate e da approvare a parte", () => {
+    const f = computeProjectFinancials(input({
+      hours: [
+        hour({ duration: 120, approvalStatus: "approved" }),
+        hour({ duration: 60, approvalStatus: "submitted" }),
+        hour({ duration: 30, approvalStatus: "draft" }),
+        hour({ duration: 240, approvalStatus: "rejected" }),
+        hour({ duration: 60, approvalStatus: "rejected", isBillable: false }),
+      ],
+    }));
+    expect(f.revenue).toMatchObject({ hoursValue: "350.00", hoursValueApproved: "200.00", hoursValuePending: "150.00", actual: "350.00" });
+    // Le ore rifiutate sono state lavorate: restano nel costo (8.5 h × 40).
+    expect(f.cost.internal).toBe("340.00");
+    expect(f.hours).toMatchObject({ total: 8.5, billable: 3.5, approvedBillable: 2, pendingBillable: 1.5, rejectedBillable: 4 });
+    expect(f.forecast.averageBillRate).toBe("100.00");
+    expect(f.warnings.map((w) => w.code)).toContain("rejected_hours");
   });
 
   it("costi esterni: fatture fornitori a consuntivo, residuo degli ordini di acquisto nella stima", () => {
