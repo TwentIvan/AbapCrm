@@ -2,6 +2,7 @@ import { Pool, neonConfig } from '@neondatabase/serverless';
 import { drizzle } from 'drizzle-orm/neon-serverless';
 import ws from "ws";
 import * as schema from "@shared/schema";
+import { LINK_PRE_411_ORDERED_TIME_ENTRIES_SQL } from "./billing-migrations";
 
 neonConfig.webSocketConstructor = ws;
 
@@ -630,6 +631,10 @@ export async function runStartupMigrations(): Promise<boolean> {
       );
       CREATE INDEX IF NOT EXISTS "customer_payments_invoice_idx" ON "customer_payments" ("customer_invoice_id");
     `);
+
+    // Ore ordinate prima della voce 411: collegate alla loro riga d'ordine prima del backfill della 413 che approva le
+    // ore ordinate (punto 4 della revisione t36). Idempotente.
+    await safeMigrate('time_entries_link_pre_411_orders', LINK_PRE_411_ORDERED_TIME_ENTRIES_SQL);
 
     // Ore fatturabili, approvazione e tariffa congelata (voce 413). Additiva e idempotente.
     // ADD VALUE a parte: un nuovo valore di enum non si può usare nella stessa transazione che lo aggiunge.
