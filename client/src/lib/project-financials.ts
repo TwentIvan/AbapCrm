@@ -10,16 +10,40 @@ export type FinancialWarningCode =
   | "uncosted_hours"
   | "current_rates"
   | "other_currency"
+  | "rejected_hours"
   | "no_budget";
 
 export interface ProjectFinancials {
   projectId: string;
   projectName: string;
   currency: string;
-  revenue: { ordered: string; orderedDraft: string; hoursValue: string; fixedInvoiced: string; actual: string; invoiced: string };
+  revenue: {
+    ordered: string;
+    orderedDraft: string;
+    /** Ore fatturabili valorizzate, senza le rifiutate dal cliente. */
+    hoursValue: string;
+    hoursValueApproved: string;
+    hoursValuePending: string;
+    fixedInvoiced: string;
+    /** max(hoursValue, invoiced): le ore fatturate con righe da preventivo o libere non contano due volte. */
+    actual: string;
+    actualSource: "hours" | "invoiced";
+    invoiced: string;
+  };
   cost: { internal: string; externalInvoiced: string; externalCommitted: string; purchaseOrdersDraft: string; actual: string };
   margin: { amount: string; percent: number | null };
-  hours: { total: number; billable: number; unpricedBillable: number; uncosted: number; atCurrentRates: number; estimated: number; remaining: number };
+  hours: {
+    total: number;
+    billable: number;
+    approvedBillable: number;
+    pendingBillable: number;
+    rejectedBillable: number;
+    unpricedBillable: number;
+    uncosted: number;
+    atCurrentRates: number;
+    estimated: number;
+    remaining: number;
+  };
   budget: {
     amount: string | null;
     source: "project" | "milestones" | null;

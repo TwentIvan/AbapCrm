@@ -151,8 +151,8 @@ describe("perimetro per organizzazione di timesheet e accordi (punti 10 e 11 t36
     const PROJECT = "33333333-3333-4333-8333-333333333333";
     h.respond = (sql) => {
       if (sql.startsWith('select "id", "name"') && sql.includes('from "projects"')) return [[PROJECT, "Alfa", null, 0, true, null]];
-      // projectId, taskId, taskType, userId, startTime, duration, isRunning, isBillable, billRate, currency, costRate, ratesFrozenAt
-      if (sql.includes('from "time_entries"')) return [[PROJECT, "task", "dev", USER, "2026-11-30 09:00:00", 60, false, true, null, null, null, null]];
+      // projectId, taskId, taskType, userId, startTime, duration, isRunning, isBillable, approvalStatus, billRate, currency, costRate, ratesFrozenAt
+      if (sql.includes('from "time_entries"')) return [[PROJECT, "task", "dev", USER, "2026-11-30 09:00:00", 60, false, true, "submitted", null, null, null, null]];
       return [];
     };
     await projectFinancialsDbStore.load(ORG, PROJECT, new Date("2026-12-01T10:00:00Z"));
@@ -160,5 +160,29 @@ describe("perimetro per organizzazione di timesheet e accordi (punti 10 e 11 t36
     expect(agreements).toBeDefined();
     expect(whereOf(agreements)).toContain('"rate_agreements"."organization_id" = $');
     expect(agreements.params).toEqual(expect.arrayContaining([USER, ORG]));
+  });
+
+  it("la marginalità legge lo stato di approvazione delle ore (punto 2 t36)", async () => {
+    const { projectFinancialsDbStore } = await import("./project-financials-store");
+    const { computeProjectFinancials } = await import("./project-financials");
+    const PROJECT = "33333333-3333-4333-8333-333333333333";
+    const FROZEN = "2026-11-30 10:00:00";
+    h.respond = (sql) => {
+      if (sql.startsWith('select "id", "name"') && sql.includes('from "projects"')) return [[PROJECT, "Alfa", null, 0, true, null]];
+      if (sql.includes('from "time_entries"')) {
+        return [
+          [PROJECT, "task", "dev", USER, "2026-11-30 09:00:00", 60, false, true, "approved", "100.00", "EUR", "40.00", FROZEN],
+          [PROJECT, "task", "dev", USER, "2026-11-30 11:00:00", 120, false, true, "rejected", "100.00", "EUR", "40.00", FROZEN],
+        ];
+      }
+      return [];
+    };
+    const [input] = await projectFinancialsDbStore.load(ORG, PROJECT, new Date("2026-12-01T10:00:00Z"));
+    const hoursQuery = h.queries.find((q) => q.sql.includes('from "time_entries"'))!;
+    expect(hoursQuery.sql).toContain('"time_entries"."approval_status"');
+    expect(input.hours.map((x) => x.approvalStatus)).toEqual(["approved", "rejected"]);
+    const f = computeProjectFinancials(input);
+    expect(f.revenue).toMatchObject({ hoursValue: "100.00", actual: "100.00" });
+    expect(f.hours).toMatchObject({ approvedBillable: 1, rejectedBillable: 2 });
   });
 });

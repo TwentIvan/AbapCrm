@@ -15,7 +15,7 @@ const NOW = new Date("2026-12-01T10:00:00Z");
 const project = (id: string, budget: string | null): ProjectFinancialsInput => ({
   project: { id, name: `Progetto ${id.slice(0, 4)}`, budget, progress: 10, isBillable: true },
   tasks: [],
-  hours: [{ duration: 600, isRunning: false, isBillable: true, billRate: "80.00", billRateCurrency: "EUR", costRate: "50.00", ratesFrozen: true }],
+  hours: [{ duration: 600, approvalStatus: "approved", isRunning: false, isBillable: true, billRate: "80.00", billRateCurrency: "EUR", costRate: "50.00", ratesFrozen: true }],
   orderLines: [{ lineTotal: "2000.00", orderStatus: "accepted", currency: "EUR" }],
   invoiceLines: [],
   purchaseOrders: [],
@@ -59,7 +59,8 @@ describe("GET /api/projects/:id/financials", () => {
     expect(res.body).toMatchObject({
       projectId: P1,
       currency: "EUR",
-      revenue: { ordered: "2000.00", actual: "800.00" },
+      revenue: { ordered: "2000.00", actual: "800.00", actualSource: "hours", hoursValueApproved: "800.00", hoursValuePending: "0.00" },
+      hours: { billable: 10, approvedBillable: 10, pendingBillable: 0, rejectedBillable: 0 },
       cost: { internal: "500.00", actual: "500.00" },
       margin: { amount: "300.00", percent: 37.5 },
       budget: { amount: "1000.00", consumedPercent: 50, progressPercent: 10, aheadOfProgress: true },
